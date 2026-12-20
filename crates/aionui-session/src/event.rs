@@ -1509,14 +1509,14 @@ mod additive_tests {
             ),
         ];
 
-        // Tripwire: every SessionEvent variant must appear. 34 variants today
-        // (7 orchestration-lowered + 27 backend-produced, incl. Notice +
+        // Tripwire: every SessionEvent variant must appear. 35 variants today
+        // (7 orchestration-lowered + 28 backend-produced, incl. Notice +
         // ToolOutputDelta + TurnDiffUpdated + SessionInfo + SessionTitle +
-        // MessageLifecycle); AdapterSpecific appears twice for its raw-timing
-        // vs structured split → 35 rows. A new variant trips.
+        // MessageLifecycle + EffortChanged); AdapterSpecific appears twice for
+        // its raw-timing vs structured split → 36 rows. A new variant trips.
         assert_eq!(
             table.len(),
-            35,
+            36,
             "every SessionEvent variant (+ the AdapterSpecific timing split) must be routed here"
         );
 
@@ -1548,7 +1548,10 @@ mod additive_tests {
             }),
             PersistTier::Display
         );
-        assert_eq!(persist_tier(&SessionEvent::EffortChanged { effort: None }), PersistTier::Display);
+        assert_eq!(
+            persist_tier(&SessionEvent::EffortChanged { effort: None }),
+            PersistTier::Display
+        );
         // subagent roster: display + state (resumable)
         assert_eq!(
             persist_tier(&SessionEvent::SubagentUpdate {

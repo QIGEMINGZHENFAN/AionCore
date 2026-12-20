@@ -1848,6 +1848,7 @@ mod tests {
             notification_tx,
             "terminal-dispatch-test",
             None,
+            Vec::new(),
             InitBudget {
                 timeout: std::time::Duration::from_secs(2),
                 cold_start: false,

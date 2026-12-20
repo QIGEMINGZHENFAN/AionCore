@@ -74,6 +74,10 @@ pub struct AcpDialectOptions {
     pub use_session_resume: bool,
     pub host_full_auto_mode: Option<ModeInfo>,
     pub full_auto_wire_mode: Option<String>,
+    /// When `true` (e.g. `agy acp >= 1.6.1`), treat `configOptions["model"]` as
+    /// the primary structured base-model list and derive per-model
+    /// `reasoning_efforts` from `models.availableModels` + `thought_level`.
+    pub prefer_config_option_models: bool,
 }
 
 /// Connection-level factory for ACP. Holds the injected `Spawner` (S14 — never
@@ -462,6 +466,7 @@ struct Discovered {
     modes: Vec<ModeInfo>,
     current_model: Option<String>,
     current_mode: Option<String>,
+    current_effort: Option<String>,
     /// Auth method ids advertised in the `initialize` RESPONSE (`authMethods[].id`).
     /// hermes returns e.g. `[bedrock, hermes-setup]`; claude ACP returns none.
     /// Non-empty ⇒ `capabilities().auth_methods` + `answer_auth` cap flip true.
@@ -1355,29 +1360,48 @@ async fn reader_task(ctx: ReaderCtx) {
                                     },
                                 );
                             } else if let Some((kind, value)) = label.split_once('\u{2192}') {
-                                // Success: authoritatively converge on the set value.
-                                let value = value.to_string();
-                                {
-                                    let mut disc = discovered.lock().unwrap_or_else(|e| e.into_inner());
-                                    match kind {
-                                        "mode" => disc.current_mode = Some(value.clone()),
-                                        "model" => disc.current_model = Some(value.clone()),
-                                        _ => {}
+                                // `agy 1.6.1 acp` returns the updated `configOptions`
+                                // synchronously inside `session/set_config_option` result.
+                                let result_config_options = frame.get("result").and_then(|r| r.get("configOptions"));
+                                if result_config_options.is_some() {
+                                    let events =
+                                        apply_config_options_update(result_config_options, &current_model, &discovered)
+                                            .await;
+                                    let cur = turn_gen.load(Ordering::SeqCst);
+                                    for ev in events {
+                                        emit(&event_tx, &session_id, cur, ev);
                                     }
-                                }
-                                let config_changed = match kind {
-                                    "mode" => Some(SessionEvent::ConfigChanged {
-                                        mode: Some(value),
-                                        model: None,
-                                    }),
-                                    "model" => Some(SessionEvent::ConfigChanged {
-                                        mode: None,
-                                        model: Some(value),
-                                    }),
-                                    _ => None,
-                                };
-                                if let Some(ev) = config_changed {
-                                    emit(&event_tx, &session_id, turn_gen.load(Ordering::SeqCst), ev);
+                                } else {
+                                    // Success: authoritatively converge on the set value.
+                                    let value = value.to_string();
+                                    let is_effort_cfg = matches!(
+                                        kind,
+                                        "config:thought_level" | "config:effort" | "config:reasoning_effort"
+                                    );
+                                    {
+                                        let mut disc = discovered.lock().unwrap_or_else(|e| e.into_inner());
+                                        match kind {
+                                            "mode" => disc.current_mode = Some(value.clone()),
+                                            "model" => disc.current_model = Some(value.clone()),
+                                            _ if is_effort_cfg => disc.current_effort = Some(value.clone()),
+                                            _ => {}
+                                        }
+                                    }
+                                    let ev = match kind {
+                                        "mode" => Some(SessionEvent::ConfigChanged {
+                                            mode: Some(value),
+                                            model: None,
+                                        }),
+                                        "model" => Some(SessionEvent::ConfigChanged {
+                                            mode: None,
+                                            model: Some(value),
+                                        }),
+                                        _ if is_effort_cfg => Some(SessionEvent::EffortChanged { effort: Some(value) }),
+                                        _ => None,
+                                    };
+                                    if let Some(ev) = ev {
+                                        emit(&event_tx, &session_id, turn_gen.load(Ordering::SeqCst), ev);
+                                    }
                                 }
                             }
                             continue;
@@ -1575,70 +1599,306 @@ async fn handle_open_response(
     // never dropped → config-options non-empty → the picker has real values and a
     // set_model does not -32602 on a stale hardcoded id (opencode prod bug). See
     // protocols/design/aioncore-opencode-acp-configoptions-model-mode-prompt.md.
-    let mut disc = discovered.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(models) = result.get("models") {
-        let avail = parse_models(models);
-        if !avail.is_empty() {
-            disc.models = avail;
-        }
-        if let Some(cur_id) = models.get("currentModelId").and_then(Value::as_str) {
-            disc.current_model = Some(cur_id.to_string());
-        }
-    }
-    if let Some(modes) = result.get("modes") {
-        let avail = parse_modes(modes);
-        if !avail.is_empty() {
-            disc.modes = avail;
-        }
-        if let Some(cur_id) = modes.get("currentModeId").and_then(Value::as_str) {
-            disc.current_mode = Some(cur_id.to_string());
-        }
-    }
-    // opencode fallback: extract model/mode from configOptions[] when the top-level
-    // keys were absent/empty. `options[]{value,name,description}` → ModelInfo/ModeInfo
-    // (value→id); `currentValue` → current_model/current_mode.
     let config_options = result.get("configOptions");
-    if disc.models.is_empty()
-        && let Some((opts, current)) = config_option_select(config_options, "model")
-    {
-        disc.models = opts
-            .into_iter()
-            .map(|(value, name, description)| ModelInfo {
-                id: value,
+    let catalog_event = {
+        let mut disc = discovered.lock().unwrap_or_else(|e| e.into_inner());
+        let structured_models = if disc.dialect.prefer_config_option_models {
+            config_option_select(config_options, "model").filter(|(opts, _)| !opts.is_empty())
+        } else {
+            None
+        };
+        let used_structured_models = structured_models.is_some();
+
+        if let Some((model_opts, current_model_opt)) = structured_models {
+            let available_model_ids: Vec<String> = result
+                .get("models")
+                .and_then(|m| m.get("availableModels"))
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|m| m.get("modelId").and_then(Value::as_str).map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let tl = config_option_select(config_options, "thought_level");
+            disc.models = derive_structured_models(
+                model_opts,
+                &available_model_ids,
+                current_model_opt.as_deref(),
+                tl.as_ref().map(|(opts, _)| opts.as_slice()),
+            );
+            disc.current_model = current_model_opt;
+            disc.current_effort = tl.as_ref().and_then(|(_, cur)| cur.clone());
+        } else if let Some(models) = result.get("models") {
+            let avail = parse_models(models);
+            if !avail.is_empty() {
+                disc.models = avail;
+            }
+            if let Some(cur_id) = models.get("currentModelId").and_then(Value::as_str) {
+                disc.current_model = Some(cur_id.to_string());
+            }
+        }
+        if let Some(modes) = result.get("modes") {
+            let avail = parse_modes(modes);
+            if !avail.is_empty() {
+                disc.modes = avail;
+            }
+            if let Some(cur_id) = modes.get("currentModeId").and_then(Value::as_str) {
+                disc.current_mode = Some(cur_id.to_string());
+            }
+        }
+        // opencode fallback: extract model/mode from configOptions[] when the top-level
+        // keys were absent/empty. `options[]{value,name,description}` → ModelInfo/ModeInfo
+        // (value→id); `currentValue` → current_model/current_mode.
+        if !used_structured_models
+            && disc.models.is_empty()
+            && let Some((opts, current)) = config_option_select(config_options, "model")
+        {
+            disc.models = opts
+                .into_iter()
+                .map(|(value, name, description)| ModelInfo {
+                    id: value,
+                    name,
+                    description,
+                    reasoning_efforts: Vec::new(),
+                    ..Default::default()
+                })
+                .collect();
+            if disc.current_model.is_none() {
+                disc.current_model = current;
+            }
+        }
+        if disc.modes.is_empty()
+            && let Some((opts, current)) = config_option_select(config_options, "mode")
+        {
+            disc.modes = opts
+                .into_iter()
+                .map(|(value, name, description)| ModeInfo {
+                    id: value,
+                    name,
+                    description,
+                })
+                .collect();
+            if disc.current_mode.is_none() {
+                disc.current_mode = current;
+            }
+        }
+        // G4: generic config option ids (NOT mode/model — those have dedicated arms),
+        // e.g. claude-acp `effort` or agy-acp `thought_level`. Gates Command::SetConfigOption
+        // (advertised ⟺ settable).
+        let generic = parse_generic_config_option_ids(config_options);
+        if disc.dialect.prefer_config_option_models || !generic.is_empty() {
+            disc.config_options = generic;
+        }
+        let raw_mode = disc.current_mode.take();
+        disc.current_mode = disc.normalize_observed_mode(raw_mode);
+        if used_structured_models {
+            let mut modes = disc.modes.clone();
+            if let Some(host_mode) = &disc.dialect.host_full_auto_mode
+                && !modes.iter().any(|m| m.id == host_mode.id)
+            {
+                modes.push(host_mode.clone());
+            }
+            Some(SessionEvent::CatalogUpdated {
+                models: disc.models.clone(),
+                modes,
+                slash_commands: disc.slash_commands.clone(),
+            })
+        } else {
+            None
+        }
+    };
+    if let Some(ev) = catalog_event {
+        emit(event_tx, session_id, cur, ev);
+    }
+}
+
+const CANONICAL_EFFORT_ORDER: &[&str] = &[
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    "persistent",
+];
+
+/// Derive structured base models with per-model `reasoning_efforts` from
+/// `configOptions["model"]` + `models.availableModels` + `configOptions["thought_level"]`.
+///
+/// Using an effort suffix allowlist AND checking `!base_ids.contains(&suffixed)`
+/// ensures prefix-overlapping base models (e.g. `gemini-pro-orchestrator` vs
+/// `gemini-pro-orchestrator-neon`) never leak non-effort suffixes into `reasoning_efforts`.
+fn derive_structured_models(
+    model_opts: Vec<(String, String, Option<String>)>,
+    available_model_ids: &[String],
+    current_model: Option<&str>,
+    tl_opts: Option<&[(String, String, Option<String>)]>,
+) -> Vec<ModelInfo> {
+    let base_ids: std::collections::HashSet<String> = model_opts.iter().map(|(id, _, _)| id.clone()).collect();
+    let mut candidate_efforts: Vec<String> = CANONICAL_EFFORT_ORDER.iter().map(|s| (*s).to_string()).collect();
+    if let Some(tl_list) = tl_opts {
+        for (val, _, _) in tl_list {
+            if !candidate_efforts.iter().any(|e| e == val) {
+                candidate_efforts.push(val.clone());
+            }
+        }
+    }
+    model_opts
+        .into_iter()
+        .map(|(base_id, name, description)| {
+            let mut reasoning_efforts = Vec::new();
+            for effort in &candidate_efforts {
+                let suffixed = format!("{base_id}-{effort}");
+                if available_model_ids.iter().any(|id| id == &suffixed) && !base_ids.contains(&suffixed) {
+                    reasoning_efforts.push(effort.clone());
+                }
+            }
+            let mut reasoning_effort_descriptions = std::collections::BTreeMap::new();
+            if current_model == Some(base_id.as_str())
+                && let Some(tl_list) = tl_opts
+            {
+                if reasoning_efforts.is_empty() {
+                    reasoning_efforts = tl_list.iter().map(|(val, _, _)| val.clone()).collect();
+                }
+                for (val, _, desc) in tl_list {
+                    if let Some(desc) = desc.as_deref().filter(|s| !s.trim().is_empty()) {
+                        reasoning_effort_descriptions.insert(val.clone(), desc.to_string());
+                    }
+                }
+            }
+            ModelInfo {
+                id: base_id,
                 name,
                 description,
-                reasoning_efforts: Vec::new(),
+                reasoning_efforts,
+                reasoning_effort_descriptions,
                 ..Default::default()
-            })
-            .collect();
-        if disc.current_model.is_none() {
-            disc.current_model = current;
+            }
+        })
+        .collect()
+}
+
+/// Apply a `configOptions[]` array from either a `config_option_update`
+/// notification or a synchronous `session/set_config_option` result.
+async fn apply_config_options_update(
+    opts: Option<&Value>,
+    current_model: &Arc<Mutex<Option<String>>>,
+    discovered: &Arc<std::sync::Mutex<Discovered>>,
+) -> Vec<SessionEvent> {
+    let generic = parse_generic_config_option_ids(opts);
+    let mode_opt = config_option_select(opts, "mode");
+    let model_opt = config_option_select(opts, "model");
+    let tl_opt = config_option_select(opts, "thought_level");
+    let opts_is_array = opts.and_then(Value::as_array).is_some();
+    let has_model_or_mode = model_opt.is_some() || mode_opt.is_some();
+
+    let (prefer_cfg, mode, model, new_effort, emit_effort, catalog_event) = {
+        let mut disc = discovered.lock().unwrap_or_else(|e| e.into_inner());
+        let prefer_cfg = disc.dialect.prefer_config_option_models;
+        if prefer_cfg {
+            disc.config_options = generic;
+            let mode = disc.normalize_observed_mode(mode_opt.as_ref().and_then(|(_, c)| c.clone()));
+            let model = model_opt.as_ref().and_then(|(_, c)| c.clone());
+            let new_effort = tl_opt.as_ref().and_then(|(_, c)| c.clone());
+            let effort_changed = disc.current_effort != new_effort
+                || (model.is_some() && tl_opt.is_none() && disc.current_effort.is_some());
+            disc.current_effort = new_effort.clone();
+
+            let mut catalog_changed = false;
+            if let Some((ref opts_list, _)) = model_opt {
+                for (value, name, description) in opts_list {
+                    if !disc.models.iter().any(|m| m.id == *value) {
+                        disc.models.push(ModelInfo {
+                            id: value.clone(),
+                            name: name.clone(),
+                            description: description.clone(),
+                            ..Default::default()
+                        });
+                        catalog_changed = true;
+                    }
+                }
+            }
+            if let Some(ref m_id) = model
+                && let Some(m) = disc.models.iter_mut().find(|m| m.id == *m_id)
+            {
+                if let Some((ref tl_opts, _)) = tl_opt {
+                    let next_efforts: Vec<String> = tl_opts.iter().map(|(val, _, _)| val.clone()).collect();
+                    if m.reasoning_efforts != next_efforts {
+                        m.reasoning_efforts = next_efforts;
+                        catalog_changed = true;
+                    }
+                    for (val, _, desc) in tl_opts {
+                        if let Some(desc) = desc.as_deref().filter(|s| !s.trim().is_empty())
+                            && m.reasoning_effort_descriptions.get(val).map(String::as_str) != Some(desc)
+                        {
+                            m.reasoning_effort_descriptions.insert(val.clone(), desc.to_string());
+                            catalog_changed = true;
+                        }
+                    }
+                } else if opts_is_array
+                    && has_model_or_mode
+                    && (!m.reasoning_efforts.is_empty() || !m.reasoning_effort_descriptions.is_empty())
+                {
+                    m.reasoning_efforts.clear();
+                    m.reasoning_effort_descriptions.clear();
+                    catalog_changed = true;
+                }
+            }
+            if mode.is_some() {
+                disc.current_mode = mode.clone();
+            }
+            if model.is_some() {
+                disc.current_model = model.clone();
+            }
+            let catalog_event = catalog_changed.then(|| {
+                let mut modes = disc.modes.clone();
+                if let Some(host_mode) = &disc.dialect.host_full_auto_mode
+                    && !modes.iter().any(|m| m.id == host_mode.id)
+                {
+                    modes.push(host_mode.clone());
+                }
+                SessionEvent::CatalogUpdated {
+                    models: disc.models.clone(),
+                    modes,
+                    slash_commands: disc.slash_commands.clone(),
+                }
+            });
+            let emit_effort = effort_changed || tl_opt.is_some() || model.is_some();
+            (prefer_cfg, mode, model, new_effort, emit_effort, catalog_event)
+        } else {
+            if !generic.is_empty() {
+                disc.config_options = generic;
+            }
+            let thought_level = tl_opt.as_ref().and_then(|(_, c)| c.as_deref());
+            let mode = disc.normalize_observed_mode(mode_opt.and_then(|(_, c)| c));
+            let model = disc.normalize_observed_model(model_opt.and_then(|(_, c)| c), thought_level);
+            if mode.is_some() {
+                disc.current_mode = mode.clone();
+            }
+            if model.is_some() {
+                disc.current_model = model.clone();
+            }
+            (prefer_cfg, mode, model, None, false, None)
         }
+    };
+
+    let mut events = Vec::new();
+    if let Some(cat) = catalog_event {
+        events.push(cat);
     }
-    if disc.modes.is_empty()
-        && let Some((opts, current)) = config_option_select(config_options, "mode")
-    {
-        disc.modes = opts
-            .into_iter()
-            .map(|(value, name, description)| ModeInfo {
-                id: value,
-                name,
-                description,
-            })
-            .collect();
-        if disc.current_mode.is_none() {
-            disc.current_mode = current;
+    if mode.is_some() || model.is_some() {
+        if let Some(m) = &model {
+            *current_model.lock().await = Some(m.clone());
         }
+        events.push(SessionEvent::ConfigChanged { mode, model });
     }
-    // G4: generic config option ids (NOT mode/model — those have dedicated arms),
-    // e.g. claude-acp `effort` or agy-acp `thought_level`. Gates Command::SetConfigOption
-    // (advertised ⟺ settable).
-    let generic = parse_generic_config_option_ids(config_options);
-    if !generic.is_empty() {
-        disc.config_options = generic;
+    if prefer_cfg && emit_effort {
+        events.push(SessionEvent::EffortChanged { effort: new_effort });
     }
-    let raw_mode = disc.current_mode.take();
-    disc.current_mode = disc.normalize_observed_mode(raw_mode);
+    events
 }
 
 /// opencode shape: pull the `configOptions[]` item with `id == want` (e.g. "model" /
@@ -2100,38 +2360,7 @@ async fn map_update(
             // `{id:"thought_level", currentValue:"low"}` while `models.availableModels`
             // lists `"gemini-3.8-flash-low"`, and echoes `mode:"accept-edits"` when the
             // host selected `"yolo"`. `Discovered::normalize_observed_*` reconciles both.
-            let opts = update.get("configOptions");
-            let generic = parse_generic_config_option_ids(opts);
-            let current_value = |id: &str| -> Option<String> {
-                opts.and_then(Value::as_array)?
-                    .iter()
-                    .find(|o| o.get("id").and_then(Value::as_str) == Some(id))
-                    .and_then(|o| o.get("currentValue").and_then(Value::as_str))
-                    .map(str::to_string)
-            };
-            let thought_level = current_value("thought_level");
-            let (mode, model) = {
-                let mut disc = discovered.lock().unwrap_or_else(|e| e.into_inner());
-                if !generic.is_empty() {
-                    disc.config_options = generic;
-                }
-                let mode = disc.normalize_observed_mode(current_value("mode"));
-                let model = disc.normalize_observed_model(current_value("model"), thought_level.as_deref());
-                if mode.is_some() {
-                    disc.current_mode = mode.clone();
-                }
-                if model.is_some() {
-                    disc.current_model = model.clone();
-                }
-                (mode, model)
-            };
-            let mut events = Vec::new();
-            if mode.is_some() || model.is_some() {
-                if let Some(m) = &model {
-                    *current_model.lock().await = Some(m.clone());
-                }
-                events.push(SessionEvent::ConfigChanged { mode, model });
-            }
+            let mut events = apply_config_options_update(update.get("configOptions"), current_model, discovered).await;
             // Keep the opaque AdapterSpecific too (carries the full options catalog for
             // any generic-option consumer; the ConfigChanged above is additive).
             events.push(SessionEvent::AdapterSpecific {
@@ -2618,6 +2847,9 @@ impl SessionBackend for AcpSessionBackend {
                 self.suspend
                     .ensure_awake(aionui_common::now_ms(), || self.wake_handle())
                     .await?;
+                if self.wake.dialect.prefer_config_option_models && self.pending_open.lock().await.is_some() {
+                    let _ = self.bound_session().await?;
+                }
                 let sid = self.bound_session().await?;
                 *self.current_model.lock().await = Some(model.clone());
                 let id = self.next_rpc_id();
@@ -2625,11 +2857,32 @@ impl SessionBackend for AcpSessionBackend {
                 // opencode `-32602 model not found` on a stale/invalid id) as a
                 // Notice{Error} instead of silently reporting success (the prod bug).
                 self.pending_set.lock().await.insert(id, format!("model→{model}"));
-                self.write_frame(json!({
-                    "jsonrpc": "2.0", "id": id, "method": "session/set_model",
-                    "params": { "sessionId": sid, "modelId": model }
-                }))
-                .await?;
+                let is_known_base_model = self.wake.dialect.prefer_config_option_models
+                    && self
+                        .discovered
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .models
+                        .iter()
+                        .any(|m| m.id == model);
+                if is_known_base_model {
+                    self.write_frame(json!({
+                        "jsonrpc": "2.0", "id": id, "method": "session/set_config_option",
+                        "params": {
+                            "sessionId": sid,
+                            "configId": "model",
+                            "optionId": "model",
+                            "value": model,
+                        }
+                    }))
+                    .await?;
+                } else {
+                    self.write_frame(json!({
+                        "jsonrpc": "2.0", "id": id, "method": "session/set_model",
+                        "params": { "sessionId": sid, "modelId": model }
+                    }))
+                    .await?;
+                }
                 Ok(CommandReceipt {
                     accepted: true,
                     admission: Admission::NoTurn,
@@ -2909,6 +3162,9 @@ impl SessionBackend for AcpSessionBackend {
         }
         if disc.current_mode.is_some() {
             caps.current_mode = disc.current_mode.clone();
+        }
+        if disc.current_effort.is_some() {
+            caps.current_effort = disc.current_effort.clone();
         }
         // Auth methods advertised in the initialize response (D2). When the agent
         // advertises any (hermes), surface them AND flip `answer_auth` true so the
@@ -4661,6 +4917,7 @@ mod tests {
                 description: None,
             }),
             full_auto_wire_mode: Some("accept-edits".into()),
+            prefer_config_option_models: false,
         };
         let seg_open = concat!(
             r#"{"jsonrpc":"2.0","id":1,"result":{"sessionId":"agy-yolo","modes":{"currentModeId":"default","availableModes":[{"id":"default","name":"Default"},{"id":"accept-edits","name":"Accept Edits"},{"id":"plan","name":"Plan"}]}}}"#,
@@ -4934,6 +5191,201 @@ mod tests {
             written.matches(r#""method":"session/prompt""#).count(),
             2,
             "both initial Send and mid-turn Steer write session/prompt frames, got: {written}"
+        );
+    }
+
+    #[tokio::test]
+    async fn agy_161_structured_config_option_models_and_effort_lifecycle() {
+        let seg_open = concat!(
+            r#"{"jsonrpc":"2.0","id":1,"result":{"sessionId":"agy-161-s1","models":{"currentModelId":"gemini-4-neon-high","availableModels":[{"modelId":"gemini-4-neon-high","name":"Gemini Neon (High)"},{"modelId":"gemini-4-neon-xhigh","name":"Gemini Neon (XHigh)"},{"modelId":"gemini-4-neon-medium","name":"Gemini Neon (Medium)"},{"modelId":"gemini-4-neon-low","name":"Gemini Neon (Low)"},{"modelId":"gemini-4-carbon-low","name":"Gemini Carbon (Low)"},{"modelId":"gemini-4-carbon-medium","name":"Gemini Carbon (Medium)"},{"modelId":"gemini-4-carbon-high","name":"Gemini Carbon (High)"},{"modelId":"gemini-pro-orchestrator-neon","name":"Orchestrator (Neon)"},{"modelId":"gemini-pro-orchestrator","name":"Orchestrator (Carbon)"},{"modelId":"claude-opus-5-5-low","name":"Claude Opus 5.5 (Low)"},{"modelId":"claude-opus-5-5-medium","name":"Claude Opus 5.5 (Medium)"},{"modelId":"claude-opus-5-5-high","name":"Claude Opus 5.5 (High)"}]},"modes":{"currentModeId":"default","availableModes":[{"id":"default","name":"Default"},{"id":"accept-edits","name":"Accept edits"},{"id":"plan","name":"Plan"}]},"configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"gemini-4-neon","options":[{"value":"gemini-4-neon","name":"Gemini Neon"},{"value":"gemini-4-carbon","name":"Gemini Carbon"},{"value":"gemini-pro-orchestrator-neon","name":"Orchestrator (Neon)"},{"value":"gemini-pro-orchestrator","name":"Orchestrator (Carbon)"},{"value":"claude-opus-5-5","name":"Claude Opus 5.5"}]},{"id":"thought_level","name":"Thinking Level","category":"thought_level","type":"select","currentValue":"high","options":[{"value":"low","name":"Low"},{"value":"medium","name":"Medium"},{"value":"high","name":"High"},{"value":"xhigh","name":"Extra"}]},{"id":"mode","name":"Mode","category":"mode","type":"select","currentValue":"default","options":[{"value":"default","name":"Default"},{"value":"accept-edits","name":"Accept edits"},{"value":"plan","name":"Plan"}]}]}}"#,
+            "\n",
+        )
+        .as_bytes()
+        .to_vec();
+        let seg_switch_claude = concat!(
+            r#"{"jsonrpc":"2.0","id":1,"result":{"configOptions":[{"id":"model","category":"model","currentValue":"claude-opus-5-5","options":[{"value":"gemini-4-neon","name":"Gemini Neon"},{"value":"claude-opus-5-5","name":"Claude Opus 5.5"}]},{"id":"thought_level","category":"thought_level","currentValue":"medium","options":[{"value":"low","name":"Low"},{"value":"medium","name":"Medium"},{"value":"high","name":"High"}]},{"id":"mode","category":"mode","currentValue":"default","options":[{"value":"default","name":"Default"}]}]}}"#,
+            "\n",
+        )
+        .as_bytes()
+        .to_vec();
+        let seg_set_effort = concat!(
+            r#"{"jsonrpc":"2.0","id":2,"result":{"configOptions":[{"id":"model","category":"model","currentValue":"claude-opus-5-5","options":[{"value":"gemini-4-neon","name":"Gemini Neon"},{"value":"claude-opus-5-5","name":"Claude Opus 5.5"}]},{"id":"thought_level","category":"thought_level","currentValue":"high","options":[{"value":"low","name":"Low"},{"value":"medium","name":"Medium"},{"value":"high","name":"High"}]},{"id":"mode","category":"mode","currentValue":"default","options":[{"value":"default","name":"Default"}]}]}}"#,
+            "\n",
+        )
+        .as_bytes()
+        .to_vec();
+        let seg_switch_orchestrator = concat!(
+            r#"{"jsonrpc":"2.0","id":3,"result":{"configOptions":[{"id":"model","category":"model","currentValue":"gemini-pro-orchestrator-neon","options":[{"value":"gemini-4-neon","name":"Gemini Neon"},{"value":"gemini-pro-orchestrator-neon","name":"Orchestrator (Neon)"}]},{"id":"mode","category":"mode","currentValue":"default","options":[{"value":"default","name":"Default"}]}]}}"#,
+            "\n",
+        )
+        .as_bytes()
+        .to_vec();
+        let seg_legacy_model = concat!(
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-161-s1","update":{"sessionUpdate":"config_option_update","configOptions":[{"id":"model","category":"model","currentValue":"gemini-4-neon","options":[{"value":"gemini-4-neon","name":"Gemini Neon"}]},{"id":"thought_level","category":"thought_level","currentValue":"xhigh","options":[{"value":"low","name":"Low"},{"value":"medium","name":"Medium"},{"value":"high","name":"High"},{"value":"xhigh","name":"Extra"}]},{"id":"mode","category":"mode","currentValue":"default","options":[{"value":"default","name":"Default"}]}]}}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":4,"result":{}}"#,
+            "\n",
+        )
+        .as_bytes()
+        .to_vec();
+
+        let fake = FakeAgentIo::never_exits(Vec::new()).with_gated_segments(vec![
+            seg_open,
+            seg_switch_claude,
+            seg_set_effort,
+            seg_switch_orchestrator,
+            seg_legacy_model,
+        ]);
+        let captured = fake.captured_stdin();
+        let release_next = fake.segment_releaser();
+        let backend = AcpSessionBackend::build_with_io_and_dialect(
+            "agy-161-sess",
+            Box::new(fake),
+            crate::backend::antigravity_acp_dialect(),
+            SessionConfig::default(),
+        )
+        .await;
+        backend.set_pending_open_for_test(1).await;
+        let mut events = backend.events();
+
+        // 1. Open response populates structured base models without prefix leaks.
+        release_next();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(env) = events.next().await {
+                if matches!(env.event, SessionEvent::CatalogUpdated { .. }) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("CatalogUpdated emitted on structured open");
+        let caps = backend.capabilities();
+        assert_eq!(caps.available_models.len(), 5);
+        assert_eq!(caps.current_model.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(caps.current_effort.as_deref(), Some("high"));
+        let by_id = |id: &str| caps.available_models.iter().find(|m| m.id == id).unwrap();
+        assert_eq!(
+            by_id("gemini-4-neon").reasoning_efforts,
+            vec!["low", "medium", "high", "xhigh"]
+        );
+        assert_eq!(
+            by_id("claude-opus-5-5").reasoning_efforts,
+            vec!["low", "medium", "high"]
+        );
+        assert!(by_id("gemini-pro-orchestrator-neon").reasoning_efforts.is_empty());
+        assert!(
+            by_id("gemini-pro-orchestrator").reasoning_efforts.is_empty(),
+            "prefix-overlapping orchestrator must not treat neon suffix as an effort"
+        );
+        assert!(backend.has_config_option("thought_level"));
+
+        // 2. Switching to known base model writes session/set_config_option(configId=model).
+        backend
+            .dispatch(Command::SetModel {
+                model: "claude-opus-5-5".into(),
+            })
+            .await
+            .expect("SetModel base model succeeds");
+        release_next();
+        let (mut saw_model, mut saw_effort) = (false, false);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(env) = events.next().await {
+                match env.event {
+                    SessionEvent::ConfigChanged { model: Some(m), .. } if m == "claude-opus-5-5" => {
+                        saw_model = true;
+                    }
+                    SessionEvent::EffortChanged { effort: Some(e) } if e == "medium" => {
+                        saw_effort = true;
+                    }
+                    _ => {}
+                }
+                if saw_model && saw_effort {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("Claude switch emits ConfigChanged + EffortChanged(medium)");
+        let written = String::from_utf8_lossy(&captured.lock().await.clone()).to_string();
+        assert!(
+            written.contains(r#""method":"session/set_config_option""#)
+                && written.contains(r#""configId":"model""#)
+                && written.contains(r#""value":"claude-opus-5-5""#),
+            "known base model must use session/set_config_option, got: {written}"
+        );
+
+        // 3. Setting reasoning_effort aliases to thought_level and updates current_effort.
+        backend
+            .dispatch(Command::SetConfigOption {
+                option_id: "reasoning_effort".into(),
+                value: "high".into(),
+            })
+            .await
+            .expect("SetConfigOption(reasoning_effort) succeeds");
+        release_next();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(env) = events.next().await {
+                if matches!(env.event, SessionEvent::EffortChanged { effort: Some(ref e) } if e == "high") {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("EffortChanged(high) arrives");
+        assert_eq!(backend.capabilities().current_effort.as_deref(), Some("high"));
+
+        // 4. Switching to Orchestrator omits thought_level -> EffortChanged(None) & allowlist updated.
+        backend
+            .dispatch(Command::SetModel {
+                model: "gemini-pro-orchestrator-neon".into(),
+            })
+            .await
+            .expect("SetModel(orchestrator) succeeds");
+        release_next();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(env) = events.next().await {
+                if matches!(env.event, SessionEvent::EffortChanged { effort: None }) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("Orchestrator switch emits EffortChanged(None)");
+        assert_eq!(backend.capabilities().current_effort, None);
+        assert!(!backend.has_config_option("thought_level"));
+
+        // 5. Legacy suffixed model id falls back to session/set_model.
+        backend
+            .dispatch(Command::SetModel {
+                model: "gemini-4-neon-xhigh".into(),
+            })
+            .await
+            .expect("legacy suffixed SetModel succeeds");
+        release_next();
+        let (mut saw_legacy_model, mut saw_legacy_effort) = (false, false);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(env) = events.next().await {
+                match env.event {
+                    SessionEvent::ConfigChanged { model: Some(m), .. } if m == "gemini-4-neon" => {
+                        saw_legacy_model = true;
+                    }
+                    SessionEvent::EffortChanged { effort: Some(e) } if e == "xhigh" => {
+                        saw_legacy_effort = true;
+                    }
+                    _ => {}
+                }
+                if saw_legacy_model && saw_legacy_effort {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("legacy switch emits ConfigChanged(gemini-4-neon) + EffortChanged(xhigh)");
+        let written2 = String::from_utf8_lossy(&captured.lock().await.clone()).to_string();
+        assert!(
+            written2.contains(r#""method":"session/set_model""#)
+                && written2.contains(r#""modelId":"gemini-4-neon-xhigh""#),
+            "legacy suffixed model id must fall back to session/set_model, got: {written2}"
         );
     }
 }

@@ -74,6 +74,83 @@ fn resolve_current_model_efforts(models: &[aionui_session::ModelInfo], current_m
     union
 }
 
+fn format_effort_label(value: &str) -> String {
+    match value {
+        "none" => "None".to_owned(),
+        "minimal" => "Minimal".to_owned(),
+        "low" => "Low".to_owned(),
+        "medium" => "Medium".to_owned(),
+        "high" => "High".to_owned(),
+        "xhigh" => "Extra High".to_owned(),
+        "max" => "Max".to_owned(),
+        "ultra" => "Ultra".to_owned(),
+        "persistent" => "Persistent".to_owned(),
+        other => {
+            let mut chars = other.chars();
+            match chars.next() {
+                Some(first) if first.is_ascii_alphabetic() => {
+                    let mut out = String::with_capacity(other.len());
+                    out.push(first.to_ascii_uppercase());
+                    out.push_str(chars.as_str());
+                    out
+                }
+                _ => other.to_owned(),
+            }
+        }
+    }
+}
+
+fn resolve_current_model_effort_description(
+    models: &[aionui_session::ModelInfo],
+    current_model: Option<&str>,
+    effort: &str,
+) -> Option<String> {
+    if let Some(desc) = current_model
+        .and_then(|id| models.iter().find(|m| m.id == id))
+        .and_then(|m| m.reasoning_effort_descriptions.get(effort))
+        .filter(|s| !s.trim().is_empty())
+    {
+        return Some(desc.clone());
+    }
+    models
+        .iter()
+        .find_map(|m| {
+            m.reasoning_effort_descriptions
+                .get(effort)
+                .filter(|s| !s.trim().is_empty())
+        })
+        .cloned()
+}
+
+fn resolve_current_model_service_tiers(
+    models: &[aionui_session::ModelInfo],
+    current_model: Option<&str>,
+) -> Vec<aionui_session::ServiceTierInfo> {
+    if let Some(model) = current_model.and_then(|id| models.iter().find(|m| m.id == id)) {
+        return model.service_tiers.clone();
+    }
+    let mut union: Vec<aionui_session::ServiceTierInfo> = Vec::new();
+    for m in models {
+        for tier in &m.service_tiers {
+            if !union.iter().any(|existing| existing.id == tier.id) {
+                union.push(tier.clone());
+            }
+        }
+    }
+    union
+}
+
+fn is_legacy_suffixed_model_id(models: &[aionui_session::ModelInfo], value: &str) -> bool {
+    models.iter().any(|m| {
+        m.reasoning_efforts.iter().any(|e| {
+            value.len() == m.id.len() + 1 + e.len()
+                && value.starts_with(&m.id)
+                && value.as_bytes()[m.id.len()] == b'-'
+                && &value[m.id.len() + 1..] == e.as_str()
+        })
+    })
+}
+
 /// Shared, cheaply-cloneable runtime state for a session task: the broadcast sender
 /// the translator writes and `subscribe()` reads, plus liveness bookkeeping.
 struct SessionRuntime {
@@ -109,6 +186,7 @@ struct SessionRuntime {
     /// (`get_config_options`) prefers this over the (synchronously-seeded) caps value so
     /// the observed re-read confirms the switch. `None` until the user picks a level.
     effort_override: std::sync::Mutex<Option<String>>,
+    service_tier_override: std::sync::Mutex<Option<String>>,
     /// Raw material from the last `CatalogUpdated`, kept so a later `ConfigChanged`
     /// can re-project the WHOLE options snapshot.
     ///
@@ -140,6 +218,7 @@ struct CapsFallback {
     mode: Option<String>,
     model: Option<String>,
     effort: Option<String>,
+    service_tier: Option<String>,
 }
 
 impl SessionRuntime {
@@ -185,6 +264,24 @@ impl SessionRuntime {
     }
     fn effort_override(&self) -> Option<String> {
         self.effort_override.lock().ok().and_then(|g| g.clone())
+    }
+    fn clear_effort_override(&self) {
+        if let Ok(mut g) = self.effort_override.lock() {
+            *g = None;
+        }
+    }
+    fn clear_caps_fallback_effort(&self) {
+        if let Ok(mut g) = self.caps_fallback.lock() {
+            g.effort = None;
+        }
+    }
+    fn set_service_tier_override(&self, tier: String) {
+        if let Ok(mut g) = self.service_tier_override.lock() {
+            *g = Some(tier);
+        }
+    }
+    fn service_tier_override(&self) -> Option<String> {
+        self.service_tier_override.lock().ok().and_then(|g| g.clone())
     }
     fn set_last_catalog(&self, modes: Vec<ModeInfo>, models: Vec<ModelInfo>) {
         if let Ok(mut g) = self.last_catalog.lock() {
@@ -494,6 +591,7 @@ impl SessionAgentTask {
             mode_override: std::sync::Mutex::new(None),
             model_override: std::sync::Mutex::new(None),
             effort_override: std::sync::Mutex::new(None),
+            service_tier_override: std::sync::Mutex::new(None),
             last_catalog: std::sync::Mutex::new(None),
             caps_fallback: std::sync::Mutex::new(CapsFallback::default()),
         });
@@ -987,10 +1085,12 @@ impl SessionAgentTask {
         // no backend Arc and would otherwise send `None` for every axis the user never
         // picked — and since the frontend REPLACES its whole snapshot on that frame, those
         // pickers would go blank.
+        let caps = self.backend.capabilities();
         self.runtime.set_caps_fallback(CapsFallback {
             mode: current_mode.clone(),
             model: current_model.clone(),
-            effort: self.backend.capabilities().current_effort,
+            effort: caps.current_effort,
+            service_tier: caps.current_service_tier,
         });
         // Same reason, for the catalog itself: a later confirmation has to re-project the
         // WHOLE snapshot, and the pump can only do that from a catalog it was handed.
@@ -1077,11 +1177,44 @@ impl SessionAgentTask {
                     .iter()
                     .map(|e| aionui_api_types::AcpConfigSelectOptionDto {
                         value: e.clone(),
-                        name: Some(e.clone()),
+                        name: Some(format_effort_label(e)),
                         label: None,
-                        description: None,
+                        description: resolve_current_model_effort_description(&models, effective_model.as_deref(), e),
                     })
                     .collect(),
+            });
+        }
+        let service_tiers = resolve_current_model_service_tiers(&models, effective_model.as_deref());
+        if !service_tiers.is_empty() {
+            let mut options = vec![aionui_api_types::AcpConfigSelectOptionDto {
+                value: "standard".into(),
+                name: Some("Standard".into()),
+                label: None,
+                description: Some("Standard processing speed".into()),
+            }];
+            options.extend(
+                service_tiers
+                    .into_iter()
+                    .map(|t| aionui_api_types::AcpConfigSelectOptionDto {
+                        value: t.id,
+                        name: Some(t.name),
+                        label: None,
+                        description: t.description,
+                    }),
+            );
+            config_options.push(aionui_api_types::AcpConfigOptionDto {
+                id: "service_tier".into(),
+                name: Some("Service Tier".into()),
+                label: None,
+                description: None,
+                category: Some("service_tier".into()),
+                option_type: "select".into(),
+                current_value: self
+                    .runtime
+                    .service_tier_override()
+                    .or(caps.current_service_tier)
+                    .or_else(|| Some("standard".into())),
+                options,
             });
         }
         Ok(aionui_api_types::GetConfigOptionsResponse { config_options })
@@ -1118,7 +1251,8 @@ impl SessionAgentTask {
             }
             "model"
                 if invalid(
-                    caps.available_models.iter().any(|m| m.id == value),
+                    caps.available_models.iter().any(|m| m.id == value)
+                        || is_legacy_suffixed_model_id(&caps.available_models, value),
                     caps.available_models.is_empty(),
                 ) =>
             {
@@ -1134,6 +1268,10 @@ impl SessionAgentTask {
             },
             "model" => Command::SetModel {
                 model: value.to_string(),
+            },
+            "service_tier" | "serviceTier" => Command::SetConfigOption {
+                option_id: "service_tier".to_string(),
+                value: value.to_string(),
             },
             other => Command::SetConfigOption {
                 option_id: other.to_string(),
@@ -1190,6 +1328,17 @@ impl SessionAgentTask {
                 // not fail the switch the CLI already applied).
                 self.persist_effort(value).await;
             }
+            "service_tier" | "serviceTier" => {
+                let normalized = if value.is_empty()
+                    || value.eq_ignore_ascii_case("standard")
+                    || value.eq_ignore_ascii_case("default")
+                {
+                    "standard"
+                } else {
+                    value
+                };
+                self.runtime.set_service_tier_override(normalized.to_string());
+            }
             _ => {
                 return Ok(aionui_api_types::SetConfigOptionResponse {
                     confirmation: aionui_api_types::ConfigOptionConfirmation::CommandAck,
@@ -1202,18 +1351,28 @@ impl SessionAgentTask {
         // `thought_level`); a caller may address it via any of its aliases, so match by
         // category for the effort axis and by id otherwise.
         let is_effort_alias = matches!(option_id, "effort" | "reasoning_effort" | "thought_level");
+        let is_service_tier_alias = matches!(option_id, "service_tier" | "serviceTier");
+        let expected_value = if is_service_tier_alias
+            && (value.is_empty() || value.eq_ignore_ascii_case("standard") || value.eq_ignore_ascii_case("default"))
+        {
+            "standard"
+        } else {
+            value
+        };
         let observed = snapshot
             .config_options
             .iter()
             .find(|o| {
                 if is_effort_alias {
                     o.category.as_deref() == Some("thought_level")
+                } else if is_service_tier_alias {
+                    o.id == "service_tier"
                 } else {
                     o.id == option_id
                 }
             })
             .and_then(|o| o.current_value.as_deref())
-            == Some(value);
+            == Some(expected_value);
         Ok(aionui_api_types::SetConfigOptionResponse {
             // `deferred` first: a deferred switch deliberately leaves `current_value` on
             // the old mode, so `observed` is false for the honest reason and must not be
@@ -2508,9 +2667,20 @@ fn catalog_partial_from_caps(caps: &aionui_session::Capabilities) -> Option<aion
             // offers the levels; the chosen one travels per-conversation via
             // `extra.thought_level`.
             "currentValue": serde_json::Value::Null,
-            "options": efforts.iter().map(|e| serde_json::json!({
-                "value": e, "name": e,
-            })).collect::<Vec<_>>(),
+            "options": efforts.iter().map(|e| {
+                let mut entry = serde_json::json!({
+                    "value": e,
+                    "name": format_effort_label(e),
+                });
+                if let Some(desc) = resolve_current_model_effort_description(
+                    &caps.available_models,
+                    caps.current_model.as_deref(),
+                    e,
+                ) {
+                    entry["description"] = serde_json::Value::String(desc);
+                }
+                entry
+            }).collect::<Vec<_>>(),
         }));
     }
     let available_commands = if caps.slash_commands.is_empty() {
@@ -2659,6 +2829,7 @@ fn session_event_name(e: &SessionEvent) -> &'static str {
                 SessionEvent::ToolOutputDelta { .. } => "ToolOutputDelta",
                 SessionEvent::TurnDiffUpdated { .. } => "TurnDiffUpdated",
                 SessionEvent::Provisioning { .. } => "Provisioning",
+                SessionEvent::EffortChanged { .. } => "EffortChanged",
                 _ => "Other",
             };
             s
@@ -2730,7 +2901,8 @@ fn emit_config_options_snapshot(modes: &[ModeInfo], models: &[ModelInfo], runtim
     // from the pushed catalog and the highlight comes from the runtime's optimistic
     // effort override (claude emits no effort echo). Emitted only when the current model
     // advertises efforts (union fallback when the current model is unknown).
-    let efforts = resolve_current_model_efforts(models, runtime.model_override().as_deref());
+    let effective_model = runtime.model_override().or_else(|| fallback.model.clone());
+    let efforts = resolve_current_model_efforts(models, effective_model.as_deref());
     if !efforts.is_empty() {
         config_options.push(aionui_api_types::AcpConfigOptionDto {
             id: "reasoning_effort".into(),
@@ -2744,11 +2916,43 @@ fn emit_config_options_snapshot(modes: &[ModeInfo], models: &[ModelInfo], runtim
                 .iter()
                 .map(|e| aionui_api_types::AcpConfigSelectOptionDto {
                     value: e.clone(),
-                    name: Some(e.clone()),
+                    name: Some(format_effort_label(e)),
                     label: None,
-                    description: None,
+                    description: resolve_current_model_effort_description(models, effective_model.as_deref(), e),
                 })
                 .collect(),
+        });
+    }
+    let service_tiers = resolve_current_model_service_tiers(models, effective_model.as_deref());
+    if !service_tiers.is_empty() {
+        let mut options = vec![aionui_api_types::AcpConfigSelectOptionDto {
+            value: "standard".into(),
+            name: Some("Standard".into()),
+            label: None,
+            description: Some("Standard processing speed".into()),
+        }];
+        options.extend(
+            service_tiers
+                .into_iter()
+                .map(|t| aionui_api_types::AcpConfigSelectOptionDto {
+                    value: t.id,
+                    name: Some(t.name),
+                    label: None,
+                    description: t.description,
+                }),
+        );
+        config_options.push(aionui_api_types::AcpConfigOptionDto {
+            id: "service_tier".into(),
+            name: Some("Service Tier".into()),
+            label: None,
+            description: None,
+            category: Some("service_tier".into()),
+            option_type: "select".into(),
+            current_value: runtime
+                .service_tier_override()
+                .or_else(|| fallback.service_tier.clone())
+                .or_else(|| Some("standard".into())),
+            options,
         });
     }
     // No categories → nothing to re-project; a spurious empty-snapshot frame would only
@@ -3077,6 +3281,19 @@ fn spawn_event_pump(
                 }
                 // Nothing to re-project until a catalog has landed. The override is still
                 // updated, so the next REST read reports the confirmed value.
+                if let Some((modes, models)) = runtime.last_catalog() {
+                    emit_config_options_snapshot(&modes, &models, &runtime);
+                }
+            }
+
+            if let SessionEvent::EffortChanged { effort } = &env.event {
+                match effort {
+                    Some(e) => runtime.set_effort_override(e.clone()),
+                    None => {
+                        runtime.clear_effort_override();
+                        runtime.clear_caps_fallback_effort();
+                    }
+                }
                 if let Some((modes, models)) = runtime.last_catalog() {
                     emit_config_options_snapshot(&modes, &models, &runtime);
                 }
@@ -10747,5 +10964,235 @@ mod catalog_writeback_tests {
         assert!(!super::is_detached_exec_call(Some(&json!({ "source": "userShell" }))));
         assert!(!super::is_detached_exec_call(Some(&json!({ "command": "ls" }))));
         assert!(!super::is_detached_exec_call(None));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn effort_labels_descriptions_and_service_tier_config_options() {
+        use std::collections::BTreeMap;
+        struct RichMetaBackend;
+        #[async_trait::async_trait]
+        impl SessionBackend for RichMetaBackend {
+            async fn dispatch(&self, _c: Command) -> Result<CommandReceipt, BackendError> {
+                Ok(CommandReceipt {
+                    accepted: true,
+                    admission: Admission::NoTurn,
+                    turn_gen: 0,
+                })
+            }
+            fn events(&self) -> BoxStream<'static, SessionEnvelope> {
+                use futures_util::StreamExt as _;
+                futures_util::stream::empty().boxed()
+            }
+            fn capabilities(&self) -> Capabilities {
+                use aionui_session::{ModelInfo, ServiceTierInfo};
+                let mut descriptions = BTreeMap::new();
+                descriptions.insert("xhigh".into(), "Deepest reasoning".into());
+                Capabilities {
+                    available_models: vec![
+                        ModelInfo {
+                            id: "gpt-6.3-astra".into(),
+                            name: "GPT-6.3-Astra".into(),
+                            description: None,
+                            reasoning_efforts: vec!["low".into(), "xhigh".into(), "ultra".into()],
+                            reasoning_effort_descriptions: descriptions,
+                            service_tiers: vec![ServiceTierInfo {
+                                id: "priority".into(),
+                                name: "Fast".into(),
+                                description: Some("2x speed".into()),
+                            }],
+                            ..Default::default()
+                        },
+                        ModelInfo {
+                            id: "gemini-4-neon".into(),
+                            name: "Gemini Neon".into(),
+                            description: None,
+                            reasoning_efforts: vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()],
+                            ..Default::default()
+                        },
+                    ],
+                    current_model: Some("gpt-6.3-astra".into()),
+                    current_effort: Some("xhigh".into()),
+                    ..Default::default()
+                }
+            }
+        }
+        assert_eq!(super::format_effort_label("xhigh"), "Extra High");
+        assert_eq!(super::format_effort_label("persistent"), "Persistent");
+
+        let backend: Arc<dyn SessionBackend> = Arc::new(RichMetaBackend);
+        let task = SessionAgentTask::new(
+            AgentType::Acp,
+            "conv-rich".into(),
+            "user-1".into(),
+            "/w".into(),
+            backend,
+            None,
+        );
+        let snap = task.get_config_options().await.unwrap();
+        let effort = snap
+            .config_options
+            .iter()
+            .find(|o| o.category.as_deref() == Some("thought_level"))
+            .expect("effort option");
+        let xhigh = effort.options.iter().find(|o| o.value == "xhigh").expect("xhigh");
+        assert_eq!(xhigh.name.as_deref(), Some("Extra High"));
+        assert_eq!(xhigh.description.as_deref(), Some("Deepest reasoning"));
+
+        let tier = snap
+            .config_options
+            .iter()
+            .find(|o| o.id == "service_tier")
+            .expect("service_tier option");
+        assert_eq!(tier.current_value.as_deref(), Some("standard"));
+        assert_eq!(tier.options.len(), 2);
+
+        let prio_resp = task.set_config_option("service_tier", "priority").await.unwrap();
+        assert!(matches!(
+            prio_resp.confirmation,
+            aionui_api_types::ConfigOptionConfirmation::Observed
+        ));
+        let std_resp = task.set_config_option("service_tier", "standard").await.unwrap();
+        assert!(matches!(
+            std_resp.confirmation,
+            aionui_api_types::ConfigOptionConfirmation::Observed
+        ));
+
+        // Legacy suffixed model id passes validation against base model + effort.
+        let legacy_ok = task.set_config_option("model", "gemini-4-neon-high").await;
+        assert!(legacy_ok.is_ok(), "legacy suffixed model id must be accepted");
+        let invalid_err = task.set_config_option("model", "gemini-4-neon-bogus").await;
+        assert!(invalid_err.is_err(), "unknown model id must still be rejected");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn emit_config_options_uses_fallback_model_and_clears_effort_on_none() {
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        struct StreamBackend(Arc<tokio::sync::Mutex<Option<tokio::sync::mpsc::Receiver<SessionEnvelope>>>>);
+        #[async_trait::async_trait]
+        impl SessionBackend for StreamBackend {
+            async fn dispatch(&self, _c: Command) -> Result<CommandReceipt, BackendError> {
+                Ok(CommandReceipt {
+                    accepted: true,
+                    admission: Admission::NoTurn,
+                    turn_gen: 0,
+                })
+            }
+            fn events(&self) -> BoxStream<'static, SessionEnvelope> {
+                use futures_util::StreamExt as _;
+                let rx = self.0.try_lock().ok().and_then(|mut g| g.take());
+                match rx {
+                    Some(rx) => {
+                        futures_util::stream::unfold(rx, |mut r| async move { r.recv().await.map(|ev| (ev, r)) })
+                            .boxed()
+                    }
+                    None => futures_util::stream::empty().boxed(),
+                }
+            }
+            fn capabilities(&self) -> Capabilities {
+                use aionui_session::ModelInfo;
+                Capabilities {
+                    available_models: vec![
+                        ModelInfo {
+                            id: "base-with-effort".into(),
+                            name: "Base".into(),
+                            description: None,
+                            reasoning_efforts: vec!["low".into(), "high".into()],
+                            ..Default::default()
+                        },
+                        ModelInfo {
+                            id: "orchestrator".into(),
+                            name: "Orchestrator".into(),
+                            description: None,
+                            reasoning_efforts: vec![],
+                            ..Default::default()
+                        },
+                    ],
+                    current_model: Some("base-with-effort".into()),
+                    current_effort: Some("high".into()),
+                    ..Default::default()
+                }
+            }
+        }
+        let backend: Arc<dyn SessionBackend> = Arc::new(StreamBackend(Arc::new(tokio::sync::Mutex::new(Some(rx)))));
+        let task = SessionAgentTask::new(
+            AgentType::Acp,
+            "conv-clear".into(),
+            "user-1".into(),
+            "/w".into(),
+            backend,
+            None,
+        );
+        let mut sub = crate::agent_task::IAgentTask::subscribe(task.as_ref());
+
+        // `emit_config_options_snapshot` must use `fallback.model` when `model_override` is None.
+        let models = vec![
+            ModelInfo {
+                id: "base-with-effort".into(),
+                name: "Base".into(),
+                description: None,
+                reasoning_efforts: vec!["low".into(), "high".into()],
+                ..Default::default()
+            },
+            ModelInfo {
+                id: "orchestrator".into(),
+                name: "Orchestrator".into(),
+                description: None,
+                reasoning_efforts: vec![],
+                ..Default::default()
+            },
+        ];
+        task.runtime_for_test().set_last_catalog(vec![], models.clone());
+        emit_config_options_snapshot(&[], &models, task.runtime_for_test());
+        let first_frame = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while let Ok(ev) = sub.recv().await {
+                if let AgentStreamEvent::AcpConfigOption(v) = ev {
+                    return Some(v);
+                }
+            }
+            None
+        })
+        .await
+        .ok()
+        .flatten()
+        .expect("initial snapshot frame");
+        let effort_before = first_frame["config_options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["category"] == "thought_level")
+            .expect("effort option via fallback.model");
+        assert_eq!(effort_before["current_value"], "high");
+
+        // EffortChanged(None) must clear both effort_override and caps_fallback.effort.
+        task.runtime_for_test().set_effort_override("high".into());
+        tx.send(SessionEnvelope {
+            session_id: "conv-clear".into(),
+            turn_gen: 1,
+            event: SessionEvent::EffortChanged { effort: None },
+        })
+        .await
+        .unwrap();
+        let cleared_frame = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while let Ok(ev) = sub.recv().await {
+                if let AgentStreamEvent::AcpConfigOption(v) = ev {
+                    let eff = v["config_options"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|o| o["category"] == "thought_level");
+                    if eff.is_some_and(|e| e["current_value"].is_null()) {
+                        return Some(v);
+                    }
+                }
+            }
+            None
+        })
+        .await
+        .ok()
+        .flatten()
+        .expect("EffortChanged(None) frame with null effort");
+        assert!(cleared_frame["config_options"].as_array().unwrap().len() >= 2);
+        assert_eq!(task.runtime_for_test().effort_override(), None);
+        assert_eq!(task.runtime_for_test().caps_fallback().effort, None);
     }
 }

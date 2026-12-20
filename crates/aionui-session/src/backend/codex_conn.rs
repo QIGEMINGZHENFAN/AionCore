@@ -959,6 +959,10 @@ struct PendingCodexAsk {
     questions_json: Value,
 }
 
+/// Upper bound on `thread/turns/list` pages walked during a paginated
+/// `Command::Rewind` (bounds N2 unbounded-history walks).
+const MAX_REWIND_PAGES: u8 = 16;
+
 /// Which pending response a claimed rpc id maps to. Models/Modes fill the
 /// per-session `discovered` cache (capabilities() merges them); Checkpoints maps
 /// to a `CheckpointList` event (O2 up-leg); RewindResolve/RewindRevert implement
@@ -974,9 +978,11 @@ enum DiscoveryKind {
     /// Legacy `thread/rollback` response (codex < 0.179.0 fallback).
     Rewind,
     /// First step of `Command::Rewind`: `thread/turns/list` response used to locate
-    /// `beforeTurnId` for `thread/revert`.
+    /// `beforeTurnId` for `thread/revert` (follows `nextCursor` up to `MAX_REWIND_PAGES`).
     RewindResolve {
         num_turns: u64,
+        seen_turns: usize,
+        pages_fetched: u8,
     },
     /// Second step of `Command::Rewind`: `thread/revert` response (falls back to
     /// `thread/rollback` on JSON-RPC `-32601`).
@@ -2171,30 +2177,40 @@ async fn reader_task(
                                                 },
                                             );
                                         }
-                                        DiscoveryKind::RewindResolve { num_turns } => {
+                                        DiscoveryKind::RewindResolve {
+                                            num_turns,
+                                            seen_turns,
+                                            pages_fetched,
+                                        } => {
                                             let turns = result
                                                 .get("data")
                                                 .and_then(Value::as_array)
                                                 .cloned()
                                                 .unwrap_or_default();
-                                            let has_more = result.get("nextCursor").is_some_and(|v| !v.is_null());
+                                            let next_cursor = result
+                                                .get("nextCursor")
+                                                .and_then(Value::as_str)
+                                                .filter(|s| !s.is_empty())
+                                                .map(str::to_string);
                                             // We requested `sortDirection: "desc"` (newest first),
                                             // so excluding the newest `num_turns` turns targets
-                                            // `turns[num_turns - 1]`.
-                                            let target_idx =
-                                                (num_turns as usize).checked_sub(1).filter(|idx| *idx < turns.len());
-                                            let before_turn_id = target_idx
+                                            // zero-based offset `num_turns - 1` across pages.
+                                            let target_offset = (num_turns as usize).saturating_sub(1);
+                                            let local_idx =
+                                                target_offset.checked_sub(seen_turns).filter(|idx| *idx < turns.len());
+                                            let before_turn_id = local_idx
                                                 .and_then(|idx| turns.get(idx))
                                                 .and_then(|t| t.get("id"))
                                                 .and_then(Value::as_str)
                                                 .map(str::to_string);
-                                            let remaining_turns = if has_more {
+                                            let total_seen = seen_turns.saturating_add(turns.len());
+                                            let remaining_turns = if next_cursor.is_some() {
                                                 0
                                             } else {
-                                                turns.len().saturating_sub(num_turns as usize) as u64
+                                                total_seen.saturating_sub(num_turns as usize) as u64
                                             };
                                             let tid = thread_binding.lock().await.clone();
-                                            if let (Some(tid), Some(before_turn_id)) = (tid, before_turn_id) {
+                                            if let (Some(tid), Some(before_turn_id)) = (tid.as_ref(), before_turn_id) {
                                                 let revert_id = rpc_id.fetch_add(1, Ordering::SeqCst) + 1;
                                                 pending_discovery.lock().await.insert(
                                                     revert_id,
@@ -2213,13 +2229,43 @@ async fn reader_task(
                                                     }
                                                 });
                                                 write_reverse_frame(&stdin, &revert_frame).await;
+                                            } else if let (Some(tid), Some(cursor)) = (tid.as_ref(), next_cursor)
+                                                && !turns.is_empty()
+                                                && pages_fetched < MAX_REWIND_PAGES
+                                            {
+                                                let next_id = rpc_id.fetch_add(1, Ordering::SeqCst) + 1;
+                                                pending_discovery.lock().await.insert(
+                                                    next_id,
+                                                    DiscoveryKind::RewindResolve {
+                                                        num_turns,
+                                                        seen_turns: total_seen,
+                                                        pages_fetched: pages_fetched + 1,
+                                                    },
+                                                );
+                                                let next_frame = json!({
+                                                    "jsonrpc": "2.0",
+                                                    "id": next_id,
+                                                    "method": "thread/turns/list",
+                                                    "params": {
+                                                        "threadId": tid,
+                                                        "sortDirection": "desc",
+                                                        "itemsView": "notLoaded",
+                                                        "cursor": cursor,
+                                                    }
+                                                });
+                                                write_reverse_frame(&stdin, &next_frame).await;
                                             } else {
                                                 emit(
                                                     &event_tx,
                                                     &session_id,
                                                     turn_gen.load(Ordering::SeqCst),
-                                                    SessionEvent::Rewound {
-                                                        to_turn: remaining_turns,
+                                                    SessionEvent::Notice {
+                                                        level: crate::event::NoticeLevel::Warning,
+                                                        message: format!(
+                                                            "Codex rewind failed: could not locate turn {num_turns} in thread history"
+                                                        ),
+                                                        localized: None,
+                                                        supersedes_key: None,
                                                     },
                                                 );
                                             }
@@ -2240,7 +2286,7 @@ async fn reader_task(
                                     let message =
                                         err.get("message").and_then(Value::as_str).unwrap_or("request rejected");
                                     match kind {
-                                        DiscoveryKind::RewindResolve { num_turns }
+                                        DiscoveryKind::RewindResolve { num_turns, .. }
                                         | DiscoveryKind::RewindRevert { num_turns, .. }
                                             if code == Some(-32601) =>
                                         {
@@ -4799,6 +4845,8 @@ impl SessionBackend for CodexSessionBackend {
                     id,
                     DiscoveryKind::RewindResolve {
                         num_turns: u64::from(num_turns),
+                        seen_turns: 0,
+                        pages_fetched: 1,
                     },
                 );
                 let frame = json!({
@@ -10475,5 +10523,106 @@ mod tests {
             .count();
         assert_eq!(compactions, 2);
         assert!(events.iter().any(|e| matches!(e, SessionEvent::Heartbeat)));
+    }
+
+    #[tokio::test]
+    async fn codex_0179_rewind_paginates_next_cursor_and_rejects_out_of_range() {
+        use futures_util::StreamExt as _;
+        // Case 1: target turn is on page 2 (num_turns = 3 across 2 pages of 2 turns).
+        let prefix = format!(
+            "{}\n",
+            r#"{"jsonrpc":"2.0","method":"thread/started","params":{"thread":{"id":"th-page"}}}"#
+        )
+        .into_bytes();
+        let paged_tail = format!(
+            "{}\n{}\n{}\n",
+            r#"{"jsonrpc":"2.0","id":1,"result":{"data":[{"id":"t-4"},{"id":"t-3"}],"nextCursor":"cur-p2"}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"result":{"data":[{"id":"t-2"},{"id":"t-1"}],"nextCursor":null}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"result":{}}"#,
+        )
+        .into_bytes();
+        let fake = FakeAgentIo::new(prefix, None).with_gated_tail(paged_tail);
+        let release = fake.stdout_releaser();
+        let captured = fake.captured_stdin();
+        let backend = CodexSessionBackend::build_with_io("codex-rb-page", Box::new(fake)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        let mut events = backend.events();
+        backend
+            .dispatch(Command::Rewind { num_turns: 3 })
+            .await
+            .expect("rewind accepted");
+        release();
+        let to_turn = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while let Some(env) = events.next().await {
+                if let SessionEvent::Rewound { to_turn } = env.event {
+                    return Some(to_turn);
+                }
+            }
+            None
+        })
+        .await
+        .ok()
+        .flatten();
+        assert_eq!(to_turn, Some(1), "4 total turns - 3 rewound = 1 remaining");
+        let written = captured_str(&captured).await;
+        assert!(
+            written.contains(r#""cursor":"cur-p2""#) && written.contains(r#""beforeTurnId":"t-2""#),
+            "expected page-2 cursor fetch and revert beforeTurnId=t-2, got: {written}"
+        );
+
+        // Case 2: out-of-range num_turns emits Notice::Warning and never claims Rewound.
+        let prefix2 = format!(
+            "{}\n",
+            r#"{"jsonrpc":"2.0","method":"thread/started","params":{"thread":{"id":"th-short"}}}"#
+        )
+        .into_bytes();
+        let short_tail = format!(
+            "{}\n",
+            r#"{"jsonrpc":"2.0","id":1,"result":{"data":[{"id":"t-2"},{"id":"t-1"}],"nextCursor":null}}"#,
+        )
+        .into_bytes();
+        let fake2 = FakeAgentIo::new(prefix2, None).with_gated_tail(short_tail);
+        let release2 = fake2.stdout_releaser();
+        let captured2 = fake2.captured_stdin();
+        let backend2 = CodexSessionBackend::build_with_io("codex-rb-short", Box::new(fake2)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        let mut events2 = backend2.events();
+        backend2
+            .dispatch(Command::Rewind { num_turns: 5 })
+            .await
+            .expect("rewind accepted");
+        release2();
+        let mut saw_warning = false;
+        let mut saw_rewound = false;
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(300), async {
+            while let Some(env) = events2.next().await {
+                match env.event {
+                    SessionEvent::Notice {
+                        level: crate::event::NoticeLevel::Warning,
+                        ref message,
+                        ..
+                    } if message.contains("could not locate turn 5") => {
+                        saw_warning = true;
+                        break;
+                    }
+                    SessionEvent::Rewound { .. } => {
+                        saw_rewound = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await;
+        assert!(
+            saw_warning,
+            "expected Warning notice when rewind target is out of range"
+        );
+        assert!(!saw_rewound, "must NOT emit fake Rewound on out-of-range rewind");
+        let written2 = captured_str(&captured2).await;
+        assert!(
+            !written2.contains("thread/revert"),
+            "must NOT send thread/revert when target turn was not found, got: {written2}"
+        );
     }
 }

@@ -1172,7 +1172,11 @@ impl SessionAgentTask {
                 description: None,
                 category: Some("thought_level".into()),
                 option_type: "select".into(),
-                current_value: self.runtime.effort_override().or(caps.current_effort),
+                current_value: self
+                    .runtime
+                    .effort_override()
+                    .or(caps.current_effort)
+                    .filter(|e| efforts.iter().any(|allowed| allowed == e)),
                 options: efforts
                     .iter()
                     .map(|e| aionui_api_types::AcpConfigSelectOptionDto {
@@ -1315,7 +1319,14 @@ impl SessionAgentTask {
                     self.runtime.set_mode_override(value.to_string());
                 }
             }
-            "model" => self.runtime.set_model_override(value.to_string()),
+            "model" => {
+                let prev_model = self.runtime.model_override().or_else(|| caps.current_model.clone());
+                self.runtime.set_model_override(value.to_string());
+                if prev_model.as_deref() != Some(value) {
+                    self.runtime.clear_effort_override();
+                    self.runtime.clear_caps_fallback_effort();
+                }
+            }
             "effort" | "reasoning_effort" | "thought_level" => {
                 // Optimistic highlight: claude emits no effort echo, so the streaming
                 // catalog push reads the current level from this override.
@@ -2911,7 +2922,10 @@ fn emit_config_options_snapshot(modes: &[ModeInfo], models: &[ModelInfo], runtim
             description: None,
             category: Some("thought_level".into()),
             option_type: "select".into(),
-            current_value: runtime.effort_override().or_else(|| fallback.effort.clone()),
+            current_value: runtime
+                .effort_override()
+                .or_else(|| fallback.effort.clone())
+                .filter(|e| efforts.iter().any(|allowed| allowed == e)),
             options: efforts
                 .iter()
                 .map(|e| aionui_api_types::AcpConfigSelectOptionDto {
@@ -3277,7 +3291,12 @@ fn spawn_event_pump(
                     runtime.set_mode_override(mode.clone());
                 }
                 if let Some(model) = model {
+                    let prev_model = runtime.model_override().or_else(|| runtime.caps_fallback().model);
                     runtime.set_model_override(model.clone());
+                    if prev_model.as_deref() != Some(model.as_str()) {
+                        runtime.clear_effort_override();
+                        runtime.clear_caps_fallback_effort();
+                    }
                 }
                 // Nothing to re-project until a catalog has landed. The override is still
                 // updated, so the next REST read reports the confirmed value.
@@ -11192,6 +11211,131 @@ mod catalog_writeback_tests {
         .flatten()
         .expect("EffortChanged(None) frame with null effort");
         assert!(cleared_frame["config_options"].as_array().unwrap().len() >= 2);
+        assert_eq!(task.runtime_for_test().effort_override(), None);
+        assert_eq!(task.runtime_for_test().caps_fallback().effort, None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn model_switch_clears_stale_effort_and_filters_unsupported_effort() {
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        struct SwitchBackend(Arc<tokio::sync::Mutex<Option<tokio::sync::mpsc::Receiver<SessionEnvelope>>>>);
+        #[async_trait::async_trait]
+        impl SessionBackend for SwitchBackend {
+            async fn dispatch(&self, _c: Command) -> Result<CommandReceipt, BackendError> {
+                Ok(CommandReceipt {
+                    accepted: true,
+                    admission: Admission::NoTurn,
+                    turn_gen: 0,
+                })
+            }
+            fn events(&self) -> BoxStream<'static, SessionEnvelope> {
+                use futures_util::StreamExt as _;
+                let rx = self.0.try_lock().ok().and_then(|mut g| g.take());
+                match rx {
+                    Some(rx) => {
+                        futures_util::stream::unfold(rx, |mut r| async move { r.recv().await.map(|ev| (ev, r)) })
+                            .boxed()
+                    }
+                    None => futures_util::stream::empty().boxed(),
+                }
+            }
+            fn capabilities(&self) -> Capabilities {
+                use aionui_session::ModelInfo;
+                Capabilities {
+                    available_models: vec![
+                        ModelInfo {
+                            id: "gemini-4-neon".into(),
+                            name: "Gemini Neon".into(),
+                            description: None,
+                            reasoning_efforts: vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()],
+                            ..Default::default()
+                        },
+                        ModelInfo {
+                            id: "claude-opus-5-5".into(),
+                            name: "Claude Opus 5.5".into(),
+                            description: None,
+                            reasoning_efforts: vec!["low".into(), "medium".into(), "high".into()],
+                            ..Default::default()
+                        },
+                        ModelInfo {
+                            id: "gemini-pro-orchestrator-neon".into(),
+                            name: "Orchestrator (Neon)".into(),
+                            description: None,
+                            reasoning_efforts: vec![],
+                            ..Default::default()
+                        },
+                    ],
+                    current_model: Some("gemini-4-neon".into()),
+                    current_effort: Some("xhigh".into()),
+                    ..Default::default()
+                }
+            }
+        }
+        let backend: Arc<dyn SessionBackend> = Arc::new(SwitchBackend(Arc::new(tokio::sync::Mutex::new(Some(rx)))));
+        let task = SessionAgentTask::new(
+            AgentType::Acp,
+            "conv-switch".into(),
+            "user-1".into(),
+            "/w".into(),
+            backend,
+            None,
+        );
+
+        // User sets xhigh on gemini-4-neon, then switches to claude-opus-5-5 (does not support xhigh).
+        let _ = task.set_config_option("reasoning_effort", "xhigh").await.unwrap();
+        assert_eq!(task.runtime_for_test().effort_override().as_deref(), Some("xhigh"));
+        let switch_resp = task.set_config_option("model", "claude-opus-5-5").await.unwrap();
+        assert_eq!(task.runtime_for_test().effort_override(), None);
+        let eff = switch_resp
+            .config_options
+            .as_ref()
+            .and_then(|opts| opts.iter().find(|o| o.category.as_deref() == Some("thought_level")))
+            .expect("claude-opus-5-5 still offers thought_level");
+        assert_eq!(
+            eff.current_value, None,
+            "unsupported xhigh from previous model must not leak into claude-opus-5-5"
+        );
+
+        // Confirmed ConfigChanged to Orchestrator via event pump must also clear latched effort.
+        let mut sub = crate::agent_task::IAgentTask::subscribe(task.as_ref());
+        task.runtime_for_test().set_effort_override("high".into());
+        tx.send(SessionEnvelope {
+            session_id: "conv-switch".into(),
+            turn_gen: 1,
+            event: SessionEvent::ConfigChanged {
+                mode: None,
+                model: Some("gemini-pro-orchestrator-neon".into()),
+            },
+        })
+        .await
+        .unwrap();
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while let Ok(ev) = sub.recv().await {
+                if let AgentStreamEvent::AcpConfigOption(v) = ev {
+                    let has_orch = v["config_options"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|o| o["id"] == "model" && o["current_value"] == "gemini-pro-orchestrator-neon");
+                    if has_orch {
+                        return Some(v);
+                    }
+                }
+            }
+            None
+        })
+        .await
+        .ok()
+        .flatten()
+        .expect("Orchestrator ConfigChanged frame");
+        assert!(
+            frame["config_options"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|o| o["category"] != "thought_level"),
+            "Orchestrator must omit thought_level"
+        );
         assert_eq!(task.runtime_for_test().effort_override(), None);
         assert_eq!(task.runtime_for_test().caps_fallback().effort, None);
     }

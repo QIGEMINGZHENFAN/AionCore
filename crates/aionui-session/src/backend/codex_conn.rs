@@ -721,6 +721,7 @@ pub fn codex_capabilities() -> Capabilities {
         current_model: None,
         current_mode: None,
         current_effort: None,
+        current_service_tier: None,
         auth_methods: vec!["chatgptAuthTokens".into(), "refresh".into()],
         // B5 (mid-turn interjection Task 4): the conversation layer now routes a
         // mid-turn send to Command::Steer (turn/steer soft injection), so a
@@ -790,8 +791,9 @@ const STEER_ACK_TIMEOUT_MS: u64 = 5_000;
 pub struct CodexSessionBackend {
     session_id: String,
     capabilities: Capabilities,
-    /// JSON-RPC request id counter (outbound client requests).
-    rpc_id: AtomicU64,
+    /// JSON-RPC request id counter (outbound client requests; shared with reader
+    /// for multi-step rewind resolution and legacy fallback).
+    rpc_id: Arc<AtomicU64>,
     /// Live turn epoch (set on dispatch(Send), read by the reader to stamp).
     turn_gen: Arc<AtomicU64>,
     /// stdin shared with the reader task: dispatch writes client requests; the
@@ -870,6 +872,11 @@ pub struct CodexSessionBackend {
     /// mirrors claude's `pending_perms`. Behind an Arc so the reader (cloned into
     /// every post-wake reader via `reader_state`) shares the one registry.
     pending_tool_approvals: Arc<std::sync::Mutex<HashMap<String, String>>>,
+    /// Open `item/tool/requestUserInput` prompts keyed by `request_id` (`id.to_string()`).
+    /// Separate from `pending_tool_approvals` because they emit/resolve `Ask` /
+    /// `AskResolved` (the `waiting_on_question` counter) and reply with
+    /// `ToolRequestUserInputResponse { answers }`.
+    pending_asks: Arc<std::sync::Mutex<HashMap<String, PendingCodexAsk>>>,
     /// GAP-A: rpc-id → [`PendingSend`] correlation for in-flight `turn/start`
     /// (and review/compact/logout) requests. codex IS a bidirectional JSON-RPC
     /// client: `turn/start` gets a synchronous response
@@ -944,12 +951,19 @@ struct PendingSend {
     opens_turn: bool,
 }
 
+/// One unanswered `item/tool/requestUserInput` reverse-RPC awaiting `AnswerAsk`.
+#[derive(Clone)]
+struct PendingCodexAsk {
+    wire_id: Value,
+    question_ids: Vec<(String, String)>,
+    questions_json: Value,
+}
+
 /// Which pending response a claimed rpc id maps to. Models/Modes fill the
 /// per-session `discovered` cache (capabilities() merges them); Checkpoints maps
-/// to a `CheckpointList` event (O2 up-leg); Rewind maps to a `Rewound{to_turn}`
-/// receipt (G3 up-leg — the post-rollback history-end the orchestrator rehydrates
-/// to / the conversation forks from, T17). All four are query/command responses
-/// the reader claims by rpc id; none touches the FSM.
+/// to a `CheckpointList` event (O2 up-leg); RewindResolve/RewindRevert implement
+/// codex 0.179.0's `thread/turns/list -> thread/revert` flow with `-32601` fallback
+/// to legacy `thread/rollback` (Rewind).
 #[derive(Clone, Copy)]
 enum DiscoveryKind {
     Models,
@@ -957,7 +971,19 @@ enum DiscoveryKind {
     /// permission-tier enum (feature 012). codex sends no `collaborationMode/list`.
     Permissions,
     Checkpoints,
+    /// Legacy `thread/rollback` response (codex < 0.179.0 fallback).
     Rewind,
+    /// First step of `Command::Rewind`: `thread/turns/list` response used to locate
+    /// `beforeTurnId` for `thread/revert`.
+    RewindResolve {
+        num_turns: u64,
+    },
+    /// Second step of `Command::Rewind`: `thread/revert` response (falls back to
+    /// `thread/rollback` on JSON-RPC `-32601`).
+    RewindRevert {
+        num_turns: u64,
+        remaining_turns: u64,
+    },
 }
 
 /// Per-session handshake-discovered capability lists (B-CODEX-MODEL-LIST).
@@ -967,6 +993,10 @@ struct Discovered {
     /// For codex this holds the fixed permission-tier mode enum mapped from
     /// `permissionProfile/list` (feature 012), NOT collaborationMode.
     modes: Vec<crate::capability::ModeInfo>,
+    /// Latest confirmed or default-seeded reasoning effort.
+    current_effort: Option<String>,
+    /// Latest confirmed service tier (e.g. `"priority"`), `None` = standard.
+    current_service_tier: Option<String>,
 }
 
 /// What `CodexSessionBackend::wake_handle` needs to re-spawn the codex app-server
@@ -995,12 +1025,14 @@ impl CodexWakeRecipe {
 #[derive(Clone)]
 struct CodexReaderState {
     session_id: String,
+    rpc_id: Arc<AtomicU64>,
     turn_gen: Arc<AtomicU64>,
     event_tx: broadcast::Sender<SessionEnvelope>,
     thread_binding: Arc<Mutex<Option<String>>>,
     active_turn_id: Arc<Mutex<Option<String>>>,
     pending_auth_id: Arc<Mutex<Option<Value>>>,
     pending_tool_approvals: Arc<std::sync::Mutex<HashMap<String, String>>>,
+    pending_asks: Arc<std::sync::Mutex<HashMap<String, PendingCodexAsk>>>,
     pending_sends: Arc<Mutex<HashMap<u64, PendingSend>>>,
     pending_discovery: Arc<Mutex<HashMap<u64, DiscoveryKind>>>,
     pending_set: Arc<Mutex<HashMap<u64, String>>>,
@@ -1031,6 +1063,7 @@ fn start_codex_reader(
     tokio::spawn(async move {
         reader_task(
             state.session_id,
+            state.rpc_id,
             stdout,
             io,
             state.turn_gen,
@@ -1039,6 +1072,7 @@ fn start_codex_reader(
             state.active_turn_id,
             state.pending_auth_id,
             state.pending_tool_approvals,
+            state.pending_asks,
             state.pending_sends,
             state.pending_discovery,
             state.pending_set,
@@ -1244,11 +1278,13 @@ impl CodexSessionBackend {
         title_gen: Arc<TitleGen>,
     ) -> Self {
         let io: Arc<dyn AgentIo> = Arc::from(io);
+        let rpc_id = Arc::new(AtomicU64::new(0));
         let turn_gen = Arc::new(AtomicU64::new(0));
         let thread_binding = Arc::new(Mutex::new(None));
         let active_turn_id = Arc::new(Mutex::new(None));
         let pending_auth_id = Arc::new(Mutex::new(None));
         let pending_tool_approvals = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let pending_asks = Arc::new(std::sync::Mutex::new(HashMap::new()));
         let current_model = Arc::new(Mutex::new(None));
         let pending_sends = Arc::new(Mutex::new(HashMap::new()));
         let pending_discovery = Arc::new(Mutex::new(HashMap::new()));
@@ -1269,12 +1305,14 @@ impl CodexSessionBackend {
 
         let reader_state = CodexReaderState {
             session_id: session_id.clone(),
+            rpc_id: rpc_id.clone(),
             turn_gen: turn_gen.clone(),
             event_tx: event_tx.clone(),
             thread_binding: thread_binding.clone(),
             active_turn_id: active_turn_id.clone(),
             pending_auth_id: pending_auth_id.clone(),
             pending_tool_approvals: pending_tool_approvals.clone(),
+            pending_asks: pending_asks.clone(),
             pending_sends: pending_sends.clone(),
             pending_discovery: pending_discovery.clone(),
             pending_set: pending_set.clone(),
@@ -1320,7 +1358,7 @@ impl CodexSessionBackend {
         Self {
             session_id,
             capabilities: codex_capabilities(),
-            rpc_id: AtomicU64::new(0),
+            rpc_id,
             turn_gen,
             stdin,
             event_tx,
@@ -1333,6 +1371,7 @@ impl CodexSessionBackend {
             active_turn_id,
             pending_auth_id,
             pending_tool_approvals,
+            pending_asks,
             current_model,
             pending_sends,
             pending_discovery,
@@ -1581,6 +1620,7 @@ impl CodexSessionBackend {
 #[allow(clippy::too_many_arguments)]
 async fn reader_task(
     session_id: String,
+    rpc_id: Arc<AtomicU64>,
     stdout: Option<aionui_process::BoxedStdout>,
     io: Arc<dyn AgentIo>,
     turn_gen: Arc<AtomicU64>,
@@ -1589,6 +1629,7 @@ async fn reader_task(
     active_turn_id: Arc<Mutex<Option<String>>>,
     pending_auth_id: Arc<Mutex<Option<Value>>>,
     pending_tool_approvals: Arc<std::sync::Mutex<HashMap<String, String>>>,
+    pending_asks: Arc<std::sync::Mutex<HashMap<String, PendingCodexAsk>>>,
     pending_sends: Arc<Mutex<HashMap<u64, PendingSend>>>,
     pending_discovery: Arc<Mutex<HashMap<u64, DiscoveryKind>>>,
     pending_set: Arc<Mutex<HashMap<u64, String>>>,
@@ -1716,6 +1757,7 @@ async fn reader_task(
                             &event_tx,
                             &pending_auth_id,
                             &pending_tool_approvals,
+                            &pending_asks,
                             &stdin,
                         )
                         .await;
@@ -1801,17 +1843,73 @@ async fn reader_task(
                                 // for the rich follow-up (error{willRetry:false} /
                                 // turn/completed). Intervening frames do NOT extend it.
                                 system_error_deadline = Some(tokio::time::Instant::now() + SYSTEM_ERROR_GRACE);
+                            } else if m == "thread/status/changed" {
+                                // codex 0.179.0 ThreadStatus::Active carries `activeFlags`
+                                // (`waitingOnApproval` / `waitingOnUserInput`). Surface a
+                                // non-terminal Heartbeat so liveness stays clear.
+                                let status_obj = params.get("status");
+                                let is_active =
+                                    status_obj.and_then(|s| s.get("type")).and_then(Value::as_str) == Some("active");
+                                let has_wait_flag = status_obj
+                                    .and_then(|s| s.get("activeFlags"))
+                                    .and_then(Value::as_array)
+                                    .is_some_and(|flags| {
+                                        flags.iter().any(|f| {
+                                            matches!(f.as_str(), Some("waitingOnApproval") | Some("waitingOnUserInput"))
+                                        })
+                                    });
+                                if is_active && has_wait_flag {
+                                    emit(&event_tx, &session_id, cur, SessionEvent::Heartbeat);
+                                }
                             }
                             continue;
                         }
-                        // serverRequest/resolved: codex's confirmation that a
-                        // ServerRequest (approval or auth-refresh) was answered →
-                        // PermissionResolved so the reducer decrements the matching
-                        // counter (R9/R15). We can't know Tool-vs-Auth from this
-                        // bookkeeping notif alone, so resolve against the pending
-                        // auth id if it matches, else default Tool (the common case).
+                        if m == "thread/settings/updated" {
+                            let settings = params
+                                .get("threadSettings")
+                                .or_else(|| params.get("thread_settings"))
+                                .unwrap_or(&Value::Null);
+                            let effort_field = settings.get("effort");
+                            let service_tier_field = settings.get("serviceTier");
+                            let effort_update = effort_field.map(|v| v.as_str().map(str::to_string));
+                            if effort_update.is_some() || service_tier_field.is_some() {
+                                let mut disc = discovered.lock().unwrap_or_else(|e| e.into_inner());
+                                if let Some(effort) = &effort_update {
+                                    disc.current_effort = effort.clone();
+                                }
+                                if let Some(tier) = service_tier_field {
+                                    disc.current_service_tier = tier.as_str().map(str::to_string);
+                                }
+                            }
+                            for ev in map_notification(m, params) {
+                                emit(&event_tx, &session_id, cur, scope_notice_to_turn(ev, cur));
+                            }
+                            if let Some(effort) = effort_update {
+                                emit(&event_tx, &session_id, cur, SessionEvent::EffortChanged { effort });
+                            }
+                            continue;
+                        }
                         if m == "serverRequest/resolved" {
                             let req_id = params.get("request_id").or_else(|| params.get("requestId")).cloned();
+                            let resolved_id = req_id.as_ref().map(|v| v.to_string()).unwrap_or_default();
+                            // Check unanswered `item/tool/requestUserInput` prompts first so
+                            // `waiting_on_question` decrements instead of `waiting_on_approval`.
+                            let was_ask = pending_asks
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove(&resolved_id)
+                                .is_some();
+                            if was_ask {
+                                emit(
+                                    &event_tx,
+                                    &session_id,
+                                    cur,
+                                    SessionEvent::AskResolved {
+                                        request_id: resolved_id,
+                                    },
+                                );
+                                continue;
+                            }
                             let kind = {
                                 let pending = pending_auth_id.lock().await;
                                 match (pending.as_ref(), req_id.as_ref()) {
@@ -1822,13 +1920,6 @@ async fn reader_task(
                             if matches!(kind, crate::event::PermissionKind::Auth) {
                                 *pending_auth_id.lock().await = None;
                             }
-                            let resolved_id = req_id.map(|v| v.to_string()).unwrap_or_default();
-                            // Drop the recovered-card entry: codex resolved this approval
-                            // (answered elsewhere or retracted), so it is no longer a
-                            // pending confirmation for REST recovery. The registry keys
-                            // by the surfaced request_id (raw for tool/file approvals,
-                            // ELICIT_PREFIX-tagged for elicitation), matching the id shape
-                            // stored on the requestApproval emit below.
                             remove_pending_tool_approval(&pending_tool_approvals, &resolved_id);
                             emit(
                                 &event_tx,
@@ -2040,69 +2131,165 @@ async fn reader_task(
                             // (next_cursor) is ignored — first page bounds the N2
                             // unbounded-catalog risk (we don't chase the cursor).
                             let disc_kind = pending_discovery.lock().await.remove(&rid);
-                            if let Some(kind) = disc_kind
-                                && let Some(result) = frame.get("result")
-                            {
-                                match kind {
-                                    DiscoveryKind::Models | DiscoveryKind::Permissions => {
-                                        fill_discovery(kind, result, &discovered);
-                                        // Signal the async catalog arrival so the conversation
-                                        // re-projects the model/mode picker (the ACP
-                                        // `emit_snapshot_events` analogue). model/list and
-                                        // permissionProfile/list are SEPARATE responses; emit a
-                                        // full snapshot of whatever `discovered` holds now, so the
-                                        // first arrival already lights the picker and later ones
-                                        // refine it. Without this the frontend, which read an empty
-                                        // `config_options` on open, never re-fetches and the
-                                        // selectors stay disabled. (codex's modes come from
-                                        // permissionProfile/list — the fixed permission-tier enum.)
-                                        let (models, modes) = {
-                                            let disc = discovered.lock().unwrap_or_else(|e| e.into_inner());
-                                            (disc.models.clone(), disc.modes.clone())
-                                        };
-                                        emit(
-                                            &event_tx,
-                                            &session_id,
-                                            turn_gen.load(Ordering::SeqCst),
-                                            SessionEvent::CatalogUpdated {
-                                                models,
-                                                modes,
-                                                // The static bridge-parity command table (codex has
-                                                // no discovery wire) — carried on the catalog event
-                                                // so the agent_metadata writeback + the frontend
-                                                // AvailableCommands push see it (ELECTRON-3PX).
-                                                slash_commands: builtin_slash_commands(),
-                                            },
-                                        );
+                            if let Some(kind) = disc_kind {
+                                if let Some(result) = frame.get("result") {
+                                    match kind {
+                                        DiscoveryKind::Models | DiscoveryKind::Permissions => {
+                                            fill_discovery(kind, result, &discovered);
+                                            let (models, modes) = {
+                                                let disc = discovered.lock().unwrap_or_else(|e| e.into_inner());
+                                                (disc.models.clone(), disc.modes.clone())
+                                            };
+                                            emit(
+                                                &event_tx,
+                                                &session_id,
+                                                turn_gen.load(Ordering::SeqCst),
+                                                SessionEvent::CatalogUpdated {
+                                                    models,
+                                                    modes,
+                                                    slash_commands: builtin_slash_commands(),
+                                                },
+                                            );
+                                        }
+                                        DiscoveryKind::Checkpoints => {
+                                            emit(
+                                                &event_tx,
+                                                &session_id,
+                                                turn_gen.load(Ordering::SeqCst),
+                                                SessionEvent::CheckpointList {
+                                                    entries: map_turns_to_checkpoints(result),
+                                                },
+                                            );
+                                        }
+                                        DiscoveryKind::Rewind => {
+                                            emit(
+                                                &event_tx,
+                                                &session_id,
+                                                turn_gen.load(Ordering::SeqCst),
+                                                SessionEvent::Rewound {
+                                                    to_turn: rollback_to_turn(result),
+                                                },
+                                            );
+                                        }
+                                        DiscoveryKind::RewindResolve { num_turns } => {
+                                            let turns = result
+                                                .get("data")
+                                                .and_then(Value::as_array)
+                                                .cloned()
+                                                .unwrap_or_default();
+                                            let has_more = result.get("nextCursor").is_some_and(|v| !v.is_null());
+                                            // We requested `sortDirection: "desc"` (newest first),
+                                            // so excluding the newest `num_turns` turns targets
+                                            // `turns[num_turns - 1]`.
+                                            let target_idx =
+                                                (num_turns as usize).checked_sub(1).filter(|idx| *idx < turns.len());
+                                            let before_turn_id = target_idx
+                                                .and_then(|idx| turns.get(idx))
+                                                .and_then(|t| t.get("id"))
+                                                .and_then(Value::as_str)
+                                                .map(str::to_string);
+                                            let remaining_turns = if has_more {
+                                                0
+                                            } else {
+                                                turns.len().saturating_sub(num_turns as usize) as u64
+                                            };
+                                            let tid = thread_binding.lock().await.clone();
+                                            if let (Some(tid), Some(before_turn_id)) = (tid, before_turn_id) {
+                                                let revert_id = rpc_id.fetch_add(1, Ordering::SeqCst) + 1;
+                                                pending_discovery.lock().await.insert(
+                                                    revert_id,
+                                                    DiscoveryKind::RewindRevert {
+                                                        num_turns,
+                                                        remaining_turns,
+                                                    },
+                                                );
+                                                let revert_frame = json!({
+                                                    "jsonrpc": "2.0",
+                                                    "id": revert_id,
+                                                    "method": "thread/revert",
+                                                    "params": {
+                                                        "threadId": tid,
+                                                        "beforeTurnId": before_turn_id,
+                                                    }
+                                                });
+                                                write_reverse_frame(&stdin, &revert_frame).await;
+                                            } else {
+                                                emit(
+                                                    &event_tx,
+                                                    &session_id,
+                                                    turn_gen.load(Ordering::SeqCst),
+                                                    SessionEvent::Rewound {
+                                                        to_turn: remaining_turns,
+                                                    },
+                                                );
+                                            }
+                                        }
+                                        DiscoveryKind::RewindRevert { remaining_turns, .. } => {
+                                            emit(
+                                                &event_tx,
+                                                &session_id,
+                                                turn_gen.load(Ordering::SeqCst),
+                                                SessionEvent::Rewound {
+                                                    to_turn: remaining_turns,
+                                                },
+                                            );
+                                        }
                                     }
-                                    DiscoveryKind::Checkpoints => {
-                                        emit(
-                                            &event_tx,
-                                            &session_id,
-                                            turn_gen.load(Ordering::SeqCst),
-                                            SessionEvent::CheckpointList {
-                                                entries: map_turns_to_checkpoints(result),
-                                            },
-                                        );
-                                    }
-                                    DiscoveryKind::Rewind => {
-                                        // G3 up-leg: thread/rollback response → Rewound
-                                        // {to_turn}. to_turn = the post-rollback history-
-                                        // end turn count (result.thread.turns.len(), the
-                                        // turns codex re-sends populated only on rollback/
-                                        // resume/fork/read). The orchestrator rehydrates to
-                                        // it / the conversation forks from it (T17); the
-                                        // reducer ignores it (no FSM phase change). Without
-                                        // this receipt the rollback silently mutated codex
-                                        // history with no upward signal (GAP-B).
-                                        emit(
-                                            &event_tx,
-                                            &session_id,
-                                            turn_gen.load(Ordering::SeqCst),
-                                            SessionEvent::Rewound {
-                                                to_turn: rollback_to_turn(result),
-                                            },
-                                        );
+                                } else if let Some(err) = frame.get("error") {
+                                    let code = err.get("code").and_then(Value::as_i64);
+                                    let message =
+                                        err.get("message").and_then(Value::as_str).unwrap_or("request rejected");
+                                    match kind {
+                                        DiscoveryKind::RewindResolve { num_turns }
+                                        | DiscoveryKind::RewindRevert { num_turns, .. }
+                                            if code == Some(-32601) =>
+                                        {
+                                            if let Some(tid) = thread_binding.lock().await.clone() {
+                                                let rollback_id = rpc_id.fetch_add(1, Ordering::SeqCst) + 1;
+                                                pending_discovery
+                                                    .lock()
+                                                    .await
+                                                    .insert(rollback_id, DiscoveryKind::Rewind);
+                                                let rollback_frame = json!({
+                                                    "jsonrpc": "2.0",
+                                                    "id": rollback_id,
+                                                    "method": "thread/rollback",
+                                                    "params": {
+                                                        "threadId": tid,
+                                                        "numTurns": num_turns,
+                                                    }
+                                                });
+                                                write_reverse_frame(&stdin, &rollback_frame).await;
+                                            } else {
+                                                emit(
+                                                    &event_tx,
+                                                    &session_id,
+                                                    turn_gen.load(Ordering::SeqCst),
+                                                    SessionEvent::Notice {
+                                                        level: crate::event::NoticeLevel::Warning,
+                                                        message: format!("Codex rewind failed: {message}"),
+                                                        localized: None,
+                                                        supersedes_key: None,
+                                                    },
+                                                );
+                                            }
+                                        }
+                                        DiscoveryKind::RewindResolve { .. }
+                                        | DiscoveryKind::RewindRevert { .. }
+                                        | DiscoveryKind::Rewind => {
+                                            emit(
+                                                &event_tx,
+                                                &session_id,
+                                                turn_gen.load(Ordering::SeqCst),
+                                                SessionEvent::Notice {
+                                                    level: crate::event::NoticeLevel::Warning,
+                                                    message: format!("Codex rewind failed: {message}"),
+                                                    localized: None,
+                                                    supersedes_key: None,
+                                                },
+                                            );
+                                        }
+                                        _ => {}
                                     }
                                 }
                             }
@@ -2390,7 +2577,7 @@ mod codex_perm {
 /// again — `warn!` so it is diagnosable (it must never silently degrade to empty
 /// like the original bug did).
 fn fill_discovery(kind: DiscoveryKind, result: &Value, discovered: &Arc<std::sync::Mutex<Discovered>>) {
-    use crate::capability::{ModeInfo, ModelInfo};
+    use crate::capability::{ModeInfo, ModelInfo, ServiceTierInfo};
     // The real wire wraps both lists in `data`; `models`/`modes` is the legacy/guessed
     // key kept only as a cross-version fallback.
     let list = |primary: &str, legacy: &str| -> Option<Vec<Value>> {
@@ -2404,31 +2591,71 @@ fn fill_discovery(kind: DiscoveryKind, result: &Value, discovered: &Arc<std::syn
         DiscoveryKind::Models => {
             let arr = list("data", "models");
             let present = arr.is_some();
+            let mut default_model_effort: Option<String> = None;
             let models = arr
                 .map(|arr| {
                     arr.iter()
                         .filter_map(|m| {
                             let id = m.get("id").and_then(Value::as_str)?.to_string();
+                            let mut reasoning_efforts = Vec::new();
+                            let mut reasoning_effort_descriptions = std::collections::BTreeMap::new();
+                            if let Some(arr) = m.get("supportedReasoningEfforts").and_then(Value::as_array) {
+                                for v in arr {
+                                    // real wire: object {reasoningEffort, description};
+                                    // legacy/guess: bare string. Accept either.
+                                    if let Some(effort) =
+                                        v.get("reasoningEffort").and_then(Value::as_str).or_else(|| v.as_str())
+                                    {
+                                        reasoning_efforts.push(effort.to_string());
+                                        if let Some(desc) =
+                                            v.get("description").and_then(Value::as_str).filter(|s| !s.is_empty())
+                                        {
+                                            reasoning_effort_descriptions.insert(effort.to_string(), desc.to_string());
+                                        }
+                                    }
+                                }
+                            }
+                            let default_reasoning_effort = m
+                                .get("defaultReasoningEffort")
+                                .and_then(Value::as_str)
+                                .map(str::to_string);
+                            if m.get("isDefault").and_then(Value::as_bool) == Some(true)
+                                && let Some(def) = &default_reasoning_effort
+                            {
+                                default_model_effort = Some(def.clone());
+                            }
+                            let service_tiers = m
+                                .get("serviceTiers")
+                                .and_then(Value::as_array)
+                                .map(|tiers| {
+                                    tiers
+                                        .iter()
+                                        .filter_map(|t| {
+                                            let tid = t.get("id").and_then(Value::as_str)?.to_string();
+                                            let name =
+                                                t.get("name").and_then(Value::as_str).unwrap_or(&tid).to_string();
+                                            let description =
+                                                t.get("description").and_then(Value::as_str).map(str::to_string);
+                                            Some(ServiceTierInfo {
+                                                id: tid,
+                                                name,
+                                                description,
+                                            })
+                                        })
+                                        .collect::<Vec<_>>()
+                                })
+                                .unwrap_or_default();
+                            let default_service_tier =
+                                m.get("defaultServiceTier").and_then(Value::as_str).map(str::to_string);
                             Some(ModelInfo {
                                 id,
                                 name: m.get("displayName").and_then(Value::as_str).unwrap_or("").to_string(),
                                 description: m.get("description").and_then(Value::as_str).map(str::to_string),
-                                reasoning_efforts: m
-                                    .get("supportedReasoningEfforts")
-                                    .and_then(Value::as_array)
-                                    .map(|e| {
-                                        e.iter()
-                                            // real wire: object {reasoningEffort, description};
-                                            // legacy/guess: bare string. Accept either.
-                                            .filter_map(|v| {
-                                                v.get("reasoningEffort")
-                                                    .and_then(Value::as_str)
-                                                    .or_else(|| v.as_str())
-                                                    .map(str::to_string)
-                                            })
-                                            .collect()
-                                    })
-                                    .unwrap_or_default(),
+                                reasoning_efforts,
+                                default_reasoning_effort,
+                                reasoning_effort_descriptions,
+                                service_tiers,
+                                default_service_tier,
                             })
                         })
                         .collect::<Vec<_>>()
@@ -2437,7 +2664,12 @@ fn fill_discovery(kind: DiscoveryKind, result: &Value, discovered: &Arc<std::syn
             if present && models.is_empty() {
                 tracing::warn!("codex model/list parsed to empty (wire shape may have drifted from result.data[])");
             }
-            discovered.lock().unwrap_or_else(|e| e.into_inner()).models = models;
+            let mut disc = discovered.lock().unwrap_or_else(|e| e.into_inner());
+            if disc.current_effort.is_none() {
+                disc.current_effort =
+                    default_model_effort.or_else(|| models.iter().find_map(|m| m.default_reasoning_effort.clone()));
+            }
+            disc.models = models;
         }
         DiscoveryKind::Permissions => {
             // codex's mode axis IS the permission axis. This is the DISCOVERY half of the
@@ -2502,7 +2734,10 @@ fn fill_discovery(kind: DiscoveryKind, result: &Value, discovered: &Arc<std::syn
         }
         // Checkpoints → CheckpointList event, Rewind → Rewound event: both mapped at
         // the call site, not a cache fill — fill_discovery is never called for them.
-        DiscoveryKind::Checkpoints | DiscoveryKind::Rewind => {}
+        DiscoveryKind::Checkpoints
+        | DiscoveryKind::Rewind
+        | DiscoveryKind::RewindResolve { .. }
+        | DiscoveryKind::RewindRevert { .. } => {}
     }
 }
 
@@ -2589,6 +2824,7 @@ async fn handle_reverse_rpc(
     event_tx: &broadcast::Sender<SessionEnvelope>,
     pending_auth_id: &Arc<Mutex<Option<Value>>>,
     pending_tool_approvals: &Arc<std::sync::Mutex<HashMap<String, String>>>,
+    pending_asks: &Arc<std::sync::Mutex<HashMap<String, PendingCodexAsk>>>,
     stdin: &Arc<Mutex<Option<aionui_process::BoxedStdin>>>,
 ) {
     let cur = turn_gen.load(Ordering::SeqCst);
@@ -2741,6 +2977,31 @@ async fn handle_reverse_rpc(
         // refused to invoke it in default OR plan mode in this env ("unavailable in the
         // current mode"). Per the no-parser-for-an-unprobed-shape discipline, deferred
         // until the trigger/mode is found and a real frame is captured.
+        // Codex native structured ask-the-user (`item/tool/requestUserInput`).
+        // Mapped into AionUI's existing `SessionEvent::Ask` / `Command::AnswerAsk` /
+        // `SessionEvent::AskResolved` channel (`waiting_on_question`).
+        "item/tool/requestUserInput" => {
+            let request_id = id.to_string();
+            let params = frame.get("params").unwrap_or(&Value::Null);
+            let (question_ids, questions_json) = parse_codex_user_input_questions(params);
+            pending_asks.lock().unwrap_or_else(|e| e.into_inner()).insert(
+                request_id.clone(),
+                PendingCodexAsk {
+                    wire_id: id.clone(),
+                    question_ids,
+                    questions_json: questions_json.clone(),
+                },
+            );
+            emit(
+                event_tx,
+                session_id,
+                cur,
+                SessionEvent::Ask {
+                    request_id,
+                    questions: questions_json,
+                },
+            );
+        }
         _ => {
             write_reverse_error(stdin, &id, -32601, "method not handled by aionui-session").await;
             emit(
@@ -2760,6 +3021,83 @@ async fn handle_reverse_rpc(
 /// shared stdin. Used by the reader to auto-reject blocking infra reverse-RPCs
 /// (A2/A3) so the JSON-RPC channel never deadlocks. Best-effort: a closed stdin
 /// means the process is gone and the turn is ending anyway.
+async fn write_reverse_frame(stdin: &Arc<Mutex<Option<aionui_process::BoxedStdin>>>, frame: &Value) {
+    let mut guard = stdin.lock().await;
+    let Some(w) = guard.as_mut() else { return };
+    use tokio::io::AsyncWriteExt;
+    if let Ok(mut line) = serde_json::to_vec(frame) {
+        line.push(b'\n');
+        let _ = w.write_all(&line).await;
+        let _ = w.flush().await;
+    }
+}
+
+fn parse_codex_user_input_questions(params: &Value) -> (Vec<(String, String)>, Value) {
+    let mut question_ids = Vec::new();
+    let mut out_questions = Vec::new();
+    if let Some(arr) = params.get("questions").and_then(Value::as_array) {
+        for q in arr {
+            let Some(q_id) = q.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            let q_text = q.get("question").and_then(Value::as_str).unwrap_or("").to_string();
+            let header = q.get("header").and_then(Value::as_str).unwrap_or("").to_string();
+            let options = q
+                .get("options")
+                .and_then(Value::as_array)
+                .map(|opts| {
+                    opts.iter()
+                        .filter_map(|o| {
+                            let label = o.get("label").and_then(Value::as_str)?;
+                            let description = o.get("description").and_then(Value::as_str).unwrap_or("");
+                            Some(json!({ "label": label, "description": description }))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            question_ids.push((q_id.to_string(), q_text.clone()));
+            out_questions.push(json!({
+                "question": q_text,
+                "header": header,
+                "options": options,
+                "multiSelect": false,
+            }));
+        }
+    }
+    (question_ids, Value::Array(out_questions))
+}
+
+fn build_codex_user_input_answers(
+    question_ids: &[(String, String)],
+    answers: Option<&[super::types::QuestionAnswer]>,
+    selected: Option<&str>,
+) -> Value {
+    let mut map = serde_json::Map::new();
+    if let Some(list) = answers {
+        for (idx, a) in list.iter().enumerate() {
+            let matched = question_ids
+                .iter()
+                .find(|(_, text)| text == &a.question)
+                .map(|(id, _)| id.clone())
+                .or_else(|| {
+                    if question_ids.len() == 1 || question_ids.len() == list.len() {
+                        question_ids.get(idx).map(|(id, _)| id.clone())
+                    } else {
+                        None
+                    }
+                });
+            if let Some(id) = matched {
+                map.insert(id, json!({ "answers": a.labels }));
+            }
+        }
+    } else if let Some(label) = selected
+        && let Some((first_id, _)) = question_ids.first()
+    {
+        map.insert(first_id.clone(), json!({ "answers": [label] }));
+    }
+    json!({ "answers": Value::Object(map) })
+}
+
 async fn write_reverse_error(
     stdin: &Arc<Mutex<Option<aionui_process::BoxedStdin>>>,
     id: &Value,
@@ -2770,14 +3108,7 @@ async fn write_reverse_error(
         return; // a notification, not a request — nothing to answer
     }
     let frame = json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } });
-    let mut guard = stdin.lock().await;
-    let Some(w) = guard.as_mut() else { return };
-    use tokio::io::AsyncWriteExt;
-    if let Ok(mut line) = serde_json::to_vec(&frame) {
-        line.push(b'\n');
-        let _ = w.write_all(&line).await;
-        let _ = w.flush().await;
-    }
+    write_reverse_frame(stdin, &frame).await;
 }
 
 /// Map a codex server notification → canonical SessionEvent(s). The A1 fix lives
@@ -2988,8 +3319,19 @@ fn map_notification(method: &str, params: &Value) -> Vec<SessionEvent> {
                 supersedes_key: None,
             }]
         }
-        // `hook/*` provisioning is a separate concern (not MCP startup) — kept as a
-        // coarse ToolsWaiting signal pending its own wire investigation.
+        "thread/reverted" => vec![],
+        "thread/compacted" => vec![SessionEvent::Notice {
+            level: crate::event::NoticeLevel::Info,
+            message: "Context compacted".into(),
+            localized: None,
+            supersedes_key: Some("codex-compaction".into()),
+        }],
+        "hook/completed" => vec![SessionEvent::Provisioning {
+            phase: ProvisioningPhase::ToolsReady,
+        }],
+        "hook/started" => vec![SessionEvent::Provisioning {
+            phase: ProvisioningPhase::ToolsWaiting,
+        }],
         m if m.starts_with("hook/") => {
             vec![SessionEvent::Provisioning {
                 phase: ProvisioningPhase::ToolsWaiting,
@@ -3371,6 +3713,43 @@ fn map_item(params: &Value, completed: bool) -> Vec<SessionEvent> {
                         kind: None,
                     });
                 }
+            }
+        }
+        "subAgentActivity" => {
+            let agent_thread_id = item
+                .get("agentThreadId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&id)
+                .to_string();
+            let label = item
+                .get("model")
+                .or_else(|| item.get("agentPath"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let status = match item.get("kind").and_then(Value::as_str).unwrap_or("") {
+                "started" | "interacted" => SubagentStatus::Running,
+                "interrupted" => SubagentStatus::Interrupted,
+                "completed" => SubagentStatus::Completed,
+                _ => SubagentStatus::Running,
+            };
+            out.push(SessionEvent::SubagentUpdate {
+                r#ref: agent_thread_id,
+                label,
+                status,
+                parent_ref: None,
+                kind: None,
+            });
+        }
+        "contextCompaction" => {
+            if completed {
+                out.push(SessionEvent::Notice {
+                    level: crate::event::NoticeLevel::Info,
+                    message: "Context compacted".into(),
+                    localized: None,
+                    supersedes_key: Some("codex-compaction".into()),
+                });
             }
         }
         "reasoning" => {} // streamed via reasoning/*Delta; bracket is the signal
@@ -4297,9 +4676,36 @@ impl SessionBackend for CodexSessionBackend {
                     turn_gen: self.turn_gen.load(Ordering::SeqCst),
                 })
             }
-            // codex has no AskUserQuestion (its MCP elicitation degrades to a
-            // Permission with ELICIT_PREFIX); Ask is never raised here.
-            Command::AnswerAsk { .. } => Err(BackendError::CommandNotSupported { command: "answer_ask" }),
+            Command::AnswerAsk { request_id, answers } => {
+                let ask = self
+                    .pending_asks
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&request_id);
+                let Some(ask) = ask else {
+                    return Err(BackendError::Transport(format!(
+                        "no pending codex ask for request_id {request_id}"
+                    )));
+                };
+                let result = build_codex_user_input_answers(&ask.question_ids, answers.as_deref(), None);
+                let frame = json!({
+                    "jsonrpc": "2.0",
+                    "id": ask.wire_id,
+                    "result": result,
+                });
+                self.write_frame(frame).await?;
+                emit(
+                    &self.event_tx,
+                    &self.session_id,
+                    self.turn_gen.load(Ordering::SeqCst),
+                    SessionEvent::AskResolved { request_id },
+                );
+                Ok(CommandReceipt {
+                    accepted: true,
+                    admission: Admission::NoTurn,
+                    turn_gen: self.turn_gen.load(Ordering::SeqCst),
+                })
+            }
             Command::AnswerAuth { method_id, credentials } => {
                 // Mid-session re-auth (R6/R15): the server raised
                 // `account/chatgptAuthTokens/refresh` (a blocking ServerRequest the
@@ -4371,21 +4777,11 @@ impl SessionBackend for CodexSessionBackend {
                 })
             }
             Command::Rewind { num_turns } => {
-                // G3 (T17 model): write codex `thread/rollback{threadId, numTurns}`
-                // (down) and register the rpc id so the reader maps the response to a
-                // `Rewound{to_turn}` receipt (up). Per the FROZEN seam contract T17,
-                // rewind is conversation-managed as a FORK (parent block stream is
-                // append-only, NOT truncated); session's job is exactly: mutate the
-                // backend history + emit the Rewound receipt the orchestrator
-                // rehydrates to and the conversation forks from. The earlier
-                // half-wiring wrote the rollback but emitted NO receipt (GAP-B) — that
-                // gap is what this closes.
-                //
-                // Idle-gated: a rollback mid-turn would race the in-flight turn's
-                // history. `active_turn_id` is the wire-truth proxy for Running (the
-                // reader sets it on turn/started, clears on turn/completed), so it
-                // catches a live turn regardless of who started it; reject a mid-turn
-                // rewind so it never silently corrupts a running turn.
+                // codex 0.179.0 replaced `thread/rollback { numTurns }` with
+                // `thread/revert { beforeTurnId }`. Resolve `beforeTurnId` from
+                // `thread/turns/list` first; if the server answers `thread/revert`
+                // with `-32601`, the reader automatically falls back to legacy
+                // `thread/rollback`.
                 if self.active_turn_id.lock().await.is_some() {
                     return Err(BackendError::Transport(
                         "cannot rewind while a turn is in flight".into(),
@@ -4399,10 +4795,19 @@ impl SessionBackend for CodexSessionBackend {
                     .await?;
                 let tid = self.bound_thread().await?;
                 let id = self.next_rpc_id();
-                self.pending_discovery.lock().await.insert(id, DiscoveryKind::Rewind);
+                self.pending_discovery.lock().await.insert(
+                    id,
+                    DiscoveryKind::RewindResolve {
+                        num_turns: u64::from(num_turns),
+                    },
+                );
                 let frame = json!({
-                    "jsonrpc": "2.0", "id": id, "method": "thread/rollback",
-                    "params": { "threadId": tid, "numTurns": num_turns }
+                    "jsonrpc": "2.0", "id": id, "method": "thread/turns/list",
+                    "params": {
+                        "threadId": tid,
+                        "sortDirection": "desc",
+                        "itemsView": "notLoaded",
+                    }
                 });
                 self.write_frame(frame).await?;
                 Ok(CommandReceipt {
@@ -4414,9 +4819,42 @@ impl SessionBackend for CodexSessionBackend {
             Command::AnswerPermission {
                 request_id,
                 decision,
-                selected: _, // codex approval is accept/decline; no pick-one label
-                answers: _,  // codex has no AskUserQuestion; per-question answers N/A
+                selected,
+                answers,
             } => {
+                // REST-recovery fallback for `item/tool/requestUserInput` (mirrors
+                // `claude_conn.rs`): resolve `waiting_on_question` with `AskResolved`.
+                let pending_ask = self
+                    .pending_asks
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&request_id);
+                if let Some(ask) = pending_ask {
+                    let result = if matches!(decision, super::types::PermissionDecision::Denied) {
+                        json!({ "answers": {} })
+                    } else if !answers.is_empty() {
+                        build_codex_user_input_answers(&ask.question_ids, Some(&answers), None)
+                    } else {
+                        build_codex_user_input_answers(&ask.question_ids, None, selected.as_deref())
+                    };
+                    let frame = json!({
+                        "jsonrpc": "2.0",
+                        "id": ask.wire_id,
+                        "result": result,
+                    });
+                    self.write_frame(frame).await?;
+                    emit(
+                        &self.event_tx,
+                        &self.session_id,
+                        self.turn_gen.load(Ordering::SeqCst),
+                        SessionEvent::AskResolved { request_id },
+                    );
+                    return Ok(CommandReceipt {
+                        accepted: true,
+                        admission: Admission::NoTurn,
+                        turn_gen: self.turn_gen.load(Ordering::SeqCst),
+                    });
+                }
                 let approved = matches!(
                     decision,
                     super::types::PermissionDecision::Approved | super::types::PermissionDecision::AllowAlways
@@ -4515,6 +4953,33 @@ impl SessionBackend for CodexSessionBackend {
                     turn_gen: self.turn_gen.load(Ordering::SeqCst),
                 })
             }
+            Command::SetConfigOption { option_id, value }
+                if matches!(option_id.as_str(), "service_tier" | "serviceTier") =>
+            {
+                self.suspend
+                    .ensure_awake(aionui_common::now_ms(), || self.wake_handle())
+                    .await?;
+                let tid = self.bound_thread().await?;
+                let id = self.next_rpc_id();
+                self.pending_set
+                    .lock()
+                    .await
+                    .insert(id, format!("service_tier\u{2192}{value}"));
+                let tier_value = match value.trim() {
+                    "" | "standard" | "default" => Value::Null,
+                    other => Value::String(other.to_string()),
+                };
+                let frame = json!({
+                    "jsonrpc": "2.0", "id": id, "method": "thread/settings/update",
+                    "params": { "threadId": tid, "serviceTier": tier_value }
+                });
+                self.write_frame(frame).await?;
+                Ok(CommandReceipt {
+                    accepted: true,
+                    admission: Admission::NoTurn,
+                    turn_gen: self.turn_gen.load(Ordering::SeqCst),
+                })
+            }
             Command::SetConfigOption { .. } => Err(BackendError::CommandNotSupported {
                 command: "set_config_option",
             }),
@@ -4578,23 +5043,22 @@ impl SessionBackend for CodexSessionBackend {
         if !disc.modes.is_empty() {
             caps.available_modes = disc.modes.clone();
         }
+        if caps.current_effort.is_none() {
+            caps.current_effort = disc.current_effort.clone();
+        }
+        if caps.current_service_tier.is_none() {
+            caps.current_service_tier = disc.current_service_tier.clone();
+        }
         caps
     }
 
     /// REST-recovery (`GET /confirmations`) source: the transient registry of
     /// currently-open (unanswered) codex approval requests — command/file
-    /// approvals (`*/requestApproval`) and MCP elicitations. The reader inserts on
-    /// each such reverse-RPC, and removes on `serverRequest/resolved` (codex
-    /// retracted/answered) and `dispatch(AnswerPermission)` (we answered). Without
-    /// this override (the default empty `Vec`), a codex tool/file approval raised
-    /// before the client subscribed — or lost on a page reload — could never be
-    /// rebuilt, and the turn hung forever waiting for an answer. The recovered
-    /// card's id==call_id==request_id, matching the live `Permission` frame so a
-    /// duplicate live+recovered pair de-dups. codex approvals carry no question
-    /// payload (AskUserQuestion is claude-only), so `questions` is always `None`;
-    /// the raw command body is NOT exposed (TIO-13) — only the approval-class title.
+    /// approvals (`*/requestApproval`), MCP elicitations, and structured
+    /// `item/tool/requestUserInput` asks.
     fn pending_permission_requests(&self) -> Vec<PendingPermissionView> {
-        self.pending_tool_approvals
+        let mut views: Vec<PendingPermissionView> = self
+            .pending_tool_approvals
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
@@ -4603,7 +5067,15 @@ impl SessionBackend for CodexSessionBackend {
                 tool_name: title.clone(),
                 questions: None,
             })
-            .collect()
+            .collect();
+        for (request_id, ask) in self.pending_asks.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            views.push(PendingPermissionView {
+                request_id: request_id.clone(),
+                tool_name: "AskUserQuestion".to_string(),
+                questions: Some(ask.questions_json.clone()),
+            });
+        }
+        views
     }
 }
 
@@ -6963,54 +7435,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dispatch_rewind_writes_rollback_and_response_maps_to_rewound() {
+    async fn dispatch_rewind_resolves_turns_then_reverts_and_falls_back_on_32601() {
         use futures_util::StreamExt as _;
-        // G3 down+up: dispatch(Rewind) writes thread/rollback{threadId,numTurns} AND
-        // the reader maps the response (post-rollback Thread with re-populated turns)
-        // to a Rewound{to_turn} receipt. to_turn = remaining turn count (T17 anchor).
-        // The fixture has a bound thread (NO active turn → not in flight) and a gated
-        // rollback response so dispatch registers the pending id before it lands.
+        // Case 1: codex 0.179.0 `thread/turns/list` -> `thread/revert { beforeTurnId }`.
         let prefix = format!(
             "{}\n",
             r#"{"jsonrpc":"2.0","method":"thread/started","params":{"thread":{"id":"th-rb"}}}"#
         )
         .into_bytes();
-        // The rollback response: rpc id 1 (the first id dispatch mints), post-rollback
-        // thread with 2 surviving turns → to_turn=2.
-        let tail = format!(
-            "{}\n",
-            r#"{"jsonrpc":"2.0","id":1,"result":{"thread":{"id":"th-rb","turns":[{"id":"t-a"},{"id":"t-b"}]}}}"#
+        let turns_and_revert = format!(
+            "{}\n{}\n",
+            r#"{"jsonrpc":"2.0","id":1,"result":{"data":[{"id":"t-3"},{"id":"t-2"},{"id":"t-1"}]}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"result":{}}"#,
         )
         .into_bytes();
-        let fake = FakeAgentIo::new(prefix, None).with_gated_tail(tail);
+        let fake = FakeAgentIo::new(prefix, None).with_gated_tail(turns_and_revert);
         let release = fake.stdout_releaser();
         let captured = fake.captured_stdin();
         let backend = CodexSessionBackend::build_with_io("codex-rb", Box::new(fake)).await;
-        // Let the reader bind the thread (the prefix) before dispatch.
         tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-        assert!(
-            backend.capabilities().supported_commands.rewind,
-            "rewind cap is true (G3)"
-        );
-
         let mut events = backend.events();
         let receipt = backend
             .dispatch(Command::Rewind { num_turns: 1 })
             .await
-            .expect("rewind accepted (cap=true, not in flight)");
+            .expect("rewind accepted");
         assert_eq!(receipt.admission, Admission::NoTurn);
-        // The down-leg frame hit the wire.
-        let written = captured_str(&captured).await;
-        assert!(
-            written.contains("thread/rollback") && written.contains(r#""numTurns":1"#),
-            "wrote thread/rollback with numTurns, got: {written}"
-        );
-        assert!(
-            written.contains(r#""threadId":"th-rb""#),
-            "rollback targets the bound thread"
-        );
-
-        // Release the gated response; the reader maps it to Rewound{to_turn:2}.
         release();
         let to_turn = tokio::time::timeout(std::time::Duration::from_secs(2), async {
             while let Some(env) = events.next().await {
@@ -7023,10 +7472,57 @@ mod tests {
         .await
         .ok()
         .flatten();
-        assert_eq!(
-            to_turn,
-            Some(2),
-            "rollback response (2 surviving turns) → Rewound{{to_turn:2}}"
+        assert_eq!(to_turn, Some(2));
+        let written = captured_str(&captured).await;
+        assert!(
+            written.contains(r#""method":"thread/turns/list""#)
+                && written.contains(r#""method":"thread/revert""#)
+                && written.contains(r#""beforeTurnId":"t-3""#),
+            "expected turns/list -> thread/revert beforeTurnId=t-3, got: {written}"
+        );
+
+        // Case 2: older codex returning `-32601` for `thread/revert` falls back to `thread/rollback`.
+        let prefix2 = format!(
+            "{}\n",
+            r#"{"jsonrpc":"2.0","method":"thread/started","params":{"thread":{"id":"th-old"}}}"#
+        )
+        .into_bytes();
+        let fallback_tail = format!(
+            "{}\n{}\n{}\n",
+            r#"{"jsonrpc":"2.0","id":1,"result":{"data":[{"id":"t-b"},{"id":"t-a"}]}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32601,"message":"unknown method thread/revert"}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"result":{"thread":{"id":"th-old","turns":[{"id":"t-a"}]}}}"#,
+        )
+        .into_bytes();
+        let fake2 = FakeAgentIo::new(prefix2, None).with_gated_tail(fallback_tail);
+        let release2 = fake2.stdout_releaser();
+        let captured2 = fake2.captured_stdin();
+        let backend2 = CodexSessionBackend::build_with_io("codex-rb-old", Box::new(fake2)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        let mut events2 = backend2.events();
+        backend2
+            .dispatch(Command::Rewind { num_turns: 1 })
+            .await
+            .expect("rewind accepted");
+        release2();
+        let to_turn2 = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while let Some(env) = events2.next().await {
+                if let SessionEvent::Rewound { to_turn } = env.event {
+                    return Some(to_turn);
+                }
+            }
+            None
+        })
+        .await
+        .ok()
+        .flatten();
+        assert_eq!(to_turn2, Some(1));
+        let written2 = captured_str(&captured2).await;
+        assert!(
+            written2.contains(r#""method":"thread/revert""#)
+                && written2.contains(r#""method":"thread/rollback""#)
+                && written2.contains(r#""numTurns":1"#),
+            "expected -32601 fallback to thread/rollback, got: {written2}"
         );
     }
 
@@ -9798,5 +10294,186 @@ mod tests {
             "a late subscriber's first event is the replayed binding, got {:?}",
             first.event
         );
+    }
+
+    #[tokio::test]
+    async fn codex_0179_hook_completed_is_tools_ready_and_started_is_waiting() {
+        let events = drive_codex(&[
+            r#"{"jsonrpc":"2.0","method":"hook/started","params":{"name":"pre"}}"#,
+            r#"{"jsonrpc":"2.0","method":"hook/completed","params":{"name":"pre"}}"#,
+        ])
+        .await;
+        let phases: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                SessionEvent::Provisioning { phase } => Some(phase),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(phases.len(), 2, "expected two provisioning events, got {phases:?}");
+        assert!(matches!(phases[0], ProvisioningPhase::ToolsWaiting));
+        assert!(matches!(phases[1], ProvisioningPhase::ToolsReady));
+    }
+
+    #[tokio::test]
+    async fn codex_0179_model_list_parses_efforts_descriptions_and_service_tiers() {
+        let model_resp = r#"{"jsonrpc":"2.0","id":70,"result":{"data":[{"id":"gpt-6.3-astra","displayName":"GPT-6.3-Astra","description":"Top model","isDefault":true,"defaultReasoningEffort":"medium","supportedReasoningEfforts":[{"reasoningEffort":"low","description":"Fast"},{"reasoningEffort":"max","description":"Maximum depth"},{"reasoningEffort":"ultra","description":"Auto delegation"},{"reasoningEffort":"persistent","description":"Long tasks"}],"serviceTiers":[{"id":"priority","name":"Fast","description":"2x speed"}],"defaultServiceTier":null}]}}"#;
+        let fake = FakeAgentIo::never_exits(format!("{model_resp}\n").into_bytes());
+        let backend = CodexSessionBackend::build_with_io("codex-179-models", Box::new(fake)).await;
+        backend.pending_discovery.lock().await.insert(70, DiscoveryKind::Models);
+        let _events = backend.events();
+        let mut caps = backend.capabilities();
+        for _ in 0..40 {
+            if !caps.available_models.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            caps = backend.capabilities();
+        }
+        assert_eq!(caps.available_models.len(), 1);
+        let m = &caps.available_models[0];
+        assert_eq!(m.reasoning_efforts, vec!["low", "max", "ultra", "persistent"]);
+        assert_eq!(m.default_reasoning_effort.as_deref(), Some("medium"));
+        assert_eq!(
+            m.reasoning_effort_descriptions.get("ultra").map(String::as_str),
+            Some("Auto delegation")
+        );
+        assert_eq!(m.service_tiers.len(), 1);
+        assert_eq!(m.service_tiers[0].id, "priority");
+        assert_eq!(m.service_tiers[0].name, "Fast");
+        assert_eq!(caps.current_effort.as_deref(), Some("medium"));
+    }
+
+    #[tokio::test]
+    async fn codex_0179_service_tier_dispatch_and_settings_updated_sync() {
+        use futures_util::StreamExt as _;
+        let fake = fake_with_binding("th-tier", None);
+        let captured = fake.captured_stdin();
+        let backend = CodexSessionBackend::build_with_io("codex-tier", Box::new(fake)).await;
+        backend
+            .dispatch(Command::SetConfigOption {
+                option_id: "service_tier".into(),
+                value: "priority".into(),
+            })
+            .await
+            .expect("priority tier accepted");
+        backend
+            .dispatch(Command::SetConfigOption {
+                option_id: "service_tier".into(),
+                value: "standard".into(),
+            })
+            .await
+            .expect("standard clears tier");
+        let written = captured_str(&captured).await;
+        assert!(
+            written.contains(r#""serviceTier":"priority""#) && written.contains(r#""serviceTier":null"#),
+            "expected priority and null serviceTier writes, got: {written}"
+        );
+
+        let notif = r#"{"jsonrpc":"2.0","method":"thread/settings/updated","params":{"threadId":"th-tier","threadSettings":{"model":"gpt-6.3-astra","effort":"xhigh","serviceTier":"priority","activePermissionProfile":{"id":":workspace"}}}}"#;
+        let fake2 = FakeAgentIo::never_exits(format!("{notif}\n").into_bytes());
+        let backend2 = CodexSessionBackend::build_with_io("codex-sync", Box::new(fake2)).await;
+        let mut events = backend2.events();
+        let mut saw_effort = false;
+        for _ in 0..40 {
+            match tokio::time::timeout(std::time::Duration::from_millis(25), events.next()).await {
+                Ok(Some(env)) => {
+                    if matches!(env.event, SessionEvent::EffortChanged { effort: Some(ref e) } if e == "xhigh") {
+                        saw_effort = true;
+                        break;
+                    }
+                }
+                _ => continue,
+            }
+        }
+        assert!(saw_effort, "expected EffortChanged(xhigh)");
+        let caps = backend2.capabilities();
+        assert_eq!(caps.current_effort.as_deref(), Some("xhigh"));
+        assert_eq!(caps.current_service_tier.as_deref(), Some("priority"));
+    }
+
+    #[tokio::test]
+    async fn codex_0179_request_user_input_ask_answer_and_resolved() {
+        use futures_util::StreamExt as _;
+        let ask_frame = r#"{"jsonrpc":"2.0","id":88,"method":"item/tool/requestUserInput","params":{"threadId":"th-ask","turnId":"tu-1","itemId":"it-1","isBlocking":true,"questions":[{"id":"q_env","header":"Env","question":"Which env?","options":[{"label":"Dev","description":"Local"},{"label":"Prod","description":"Live"}]}]}}"#;
+        let fake = FakeAgentIo::never_exits(format!("{ask_frame}\n").into_bytes());
+        let captured = fake.captured_stdin();
+        let backend = CodexSessionBackend::build_with_io("codex-ask", Box::new(fake)).await;
+        let mut events = backend.events();
+        let saw_ask = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while let Some(env) = events.next().await {
+                if let SessionEvent::Ask { request_id, questions } = env.event {
+                    return Some((request_id, questions));
+                }
+            }
+            None
+        })
+        .await
+        .ok()
+        .flatten()
+        .expect("expected SessionEvent::Ask");
+        assert_eq!(saw_ask.0, "88");
+        assert_eq!(saw_ask.1[0]["question"], "Which env?");
+        assert_eq!(backend.pending_permission_requests().len(), 1);
+        assert_eq!(backend.pending_permission_requests()[0].tool_name, "AskUserQuestion");
+
+        backend
+            .dispatch(Command::AnswerAsk {
+                request_id: "88".into(),
+                answers: Some(vec![crate::backend::types::QuestionAnswer {
+                    question: "Which env?".into(),
+                    labels: vec!["Dev".into()],
+                }]),
+            })
+            .await
+            .expect("AnswerAsk accepted");
+        let written = captured_str(&captured).await;
+        assert!(
+            written.contains(r#""id":88"#) && written.contains(r#""q_env":{"answers":["Dev"]}"#),
+            "expected ToolRequestUserInputResponse, got: {written}"
+        );
+        assert!(backend.pending_permission_requests().is_empty());
+
+        // `serverRequest/resolved` for an unanswered ask must emit `AskResolved`, NOT `PermissionResolved`.
+        let resolved_tail = format!(
+            "{}\n{}\n",
+            ask_frame, r#"{"jsonrpc":"2.0","method":"serverRequest/resolved","params":{"requestId":88}}"#
+        );
+        let events2 = drive_codex(&resolved_tail.lines().collect::<Vec<_>>()).await;
+        assert!(
+            events2
+                .iter()
+                .any(|e| matches!(e, SessionEvent::AskResolved { request_id } if request_id == "88")),
+            "expected AskResolved for resolved ask, got {events2:?}"
+        );
+        assert!(
+            !events2
+                .iter()
+                .any(|e| matches!(e, SessionEvent::PermissionResolved { request_id, .. } if request_id == "88")),
+            "must NOT emit PermissionResolved for resolved ask"
+        );
+    }
+
+    #[tokio::test]
+    async fn codex_0179_subagent_activity_compaction_and_active_flags() {
+        let events = drive_codex(&[
+            r#"{"jsonrpc":"2.0","method":"item/completed","params":{"item":{"type":"subAgentActivity","id":"sa-1","agentThreadId":"child-7","agentPath":"worker/a","kind":"completed","model":"gpt-6.3-astra"}}}"#,
+            r#"{"jsonrpc":"2.0","method":"item/completed","params":{"item":{"type":"contextCompaction","id":"cc-1"}}}"#,
+            r#"{"jsonrpc":"2.0","method":"thread/compacted","params":{"threadId":"th-1","turnId":"t-1"}}"#,
+            r#"{"jsonrpc":"2.0","method":"thread/reverted","params":{"threadId":"th-1"}}"#,
+            r#"{"jsonrpc":"2.0","method":"thread/status/changed","params":{"threadId":"th-1","status":{"type":"active","activeFlags":["waitingOnApproval"]}}}"#,
+        ])
+        .await;
+        assert!(events.iter().any(|e| matches!(
+            e,
+            SessionEvent::SubagentUpdate { r#ref, label: Some(l), status: SubagentStatus::Completed, .. }
+            if r#ref == "child-7" && l == "gpt-6.3-astra"
+        )));
+        let compactions = events
+            .iter()
+            .filter(|e| matches!(e, SessionEvent::Notice { level: crate::event::NoticeLevel::Info, message, .. } if message == "Context compacted"))
+            .count();
+        assert_eq!(compactions, 2);
+        assert!(events.iter().any(|e| matches!(e, SessionEvent::Heartbeat)));
     }
 }

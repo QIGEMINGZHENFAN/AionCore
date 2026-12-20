@@ -354,6 +354,12 @@ pub enum SessionEvent {
         model: Option<String>,
     },
 
+    /// Confirmed reasoning-effort change (e.g. codex `thread/settings/updated`,
+    /// agy acp `config_option_update`). `None` clears the active effort (e.g.
+    /// switching to an Orchestrator model with no `thought_level` axis).
+    /// Reducer no-op (pure UI surface, like `ConfigChanged`).
+    EffortChanged { effort: Option<String> },
+
     /// The selectable model/mode/slash-command catalog became available. Unlike
     /// ACP (whose `session/new` RESPONSE carries the catalog synchronously, so the
     /// frontend picker is populated the instant `open_session` returns), the direct-
@@ -971,6 +977,7 @@ pub fn classify(event: &SessionEvent) -> EventClass {
         | Provisioning { .. }
         | Rewound { .. }
         | ConfigChanged { .. }
+        | EffortChanged { .. }
         | CatalogUpdated { .. }
         | SubagentUpdate { .. }
         | SubagentDetail { .. }
@@ -1029,6 +1036,7 @@ pub fn persist_tier(event: &SessionEvent) -> PersistTier {
             | UsageDelta { .. }
             | Provisioning { .. }
             | ConfigChanged { .. }
+            | EffortChanged { .. }
             // an out-of-turn advisory the user should keep seeing in history
             | Notice { .. }
             | MessageFinalized(..) => PersistTier::Display,
@@ -1137,6 +1145,12 @@ mod additive_tests {
             classify(&SessionEvent::ConfigChanged {
                 mode: Some("plan".into()),
                 model: None
+            }),
+            EventClass::BackendProduced
+        );
+        assert_eq!(
+            classify(&SessionEvent::EffortChanged {
+                effort: Some("high".into())
             }),
             EventClass::BackendProduced
         );
@@ -1390,6 +1404,14 @@ mod additive_tests {
                 Display,
             ),
             (
+                "EffortChanged",
+                SessionEvent::EffortChanged {
+                    effort: Some("high".into()),
+                },
+                BackendProduced,
+                Display,
+            ),
+            (
                 "MessageFinalized",
                 SessionEvent::MessageFinalized(FinalizedMessage {
                     item_id: "m".into(),
@@ -1487,14 +1509,14 @@ mod additive_tests {
             ),
         ];
 
-        // Tripwire: every SessionEvent variant must appear. 34 variants today
-        // (7 orchestration-lowered + 27 backend-produced, incl. Notice +
+        // Tripwire: every SessionEvent variant must appear. 35 variants today
+        // (7 orchestration-lowered + 28 backend-produced, incl. Notice +
         // ToolOutputDelta + TurnDiffUpdated + SessionInfo + SessionTitle +
-        // MessageLifecycle); AdapterSpecific appears twice for its raw-timing
-        // vs structured split → 35 rows. A new variant trips.
+        // MessageLifecycle + EffortChanged); AdapterSpecific appears twice for
+        // its raw-timing vs structured split → 36 rows. A new variant trips.
         assert_eq!(
             table.len(),
-            35,
+            36,
             "every SessionEvent variant (+ the AdapterSpecific timing split) must be routed here"
         );
 
@@ -1524,6 +1546,10 @@ mod additive_tests {
                 mode: None,
                 model: Some("opus".into())
             }),
+            PersistTier::Display
+        );
+        assert_eq!(
+            persist_tier(&SessionEvent::EffortChanged { effort: None }),
             PersistTier::Display
         );
         // subagent roster: display + state (resumable)
@@ -1655,6 +1681,9 @@ mod additive_tests {
             SessionEvent::ConfigChanged {
                 mode: Some("plan".into()),
                 model: None,
+            },
+            SessionEvent::EffortChanged {
+                effort: Some("high".into()),
             },
             SessionEvent::SubagentUpdate {
                 r#ref: "agent-9".into(),

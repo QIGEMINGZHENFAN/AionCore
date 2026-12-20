@@ -69,6 +69,9 @@ pub struct Capabilities {
     /// the last value it set via `SetConfigOption{effort}` and surfaces it here so the
     /// picker highlights the active level. `None` = no effort axis / never set.
     pub current_effort: Option<String>,
+    /// Currently-selected service tier (e.g. codex `"priority"` Fast mode), when
+    /// reported by the backend. `None` = standard/default tier.
+    pub current_service_tier: Option<String>,
     /// NEW (007 §9.17/Addendum 9): auth methods. NON-EMPTY ⇒ this backend can
     /// raise a mid-session `Permission{kind:Auth}` and accept `AnswerAuth` →
     /// enables the `waiting_on_auth` counter path. Empty = no mid-session auth.
@@ -205,6 +208,14 @@ pub enum PromptAcceptedSource {
     None,
 }
 
+/// Service tier / speed mode advertised by a model (e.g. codex `"priority"` Fast).
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub struct ServiceTierInfo {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+}
+
 /// 007 §9.10: an advertised model (discovery, open set).
 /// serde-derived so `SessionEvent::CatalogUpdated` can carry it across the seam.
 #[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -213,6 +224,14 @@ pub struct ModelInfo {
     pub name: String,
     pub description: Option<String>,
     pub reasoning_efforts: Vec<String>,
+    #[serde(default)]
+    pub default_reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub reasoning_effort_descriptions: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub service_tiers: Vec<ServiceTierInfo>,
+    #[serde(default)]
+    pub default_service_tier: Option<String>,
 }
 
 /// 007 §9.10: an advertised mode (discovery, open set).
@@ -268,7 +287,7 @@ pub struct SignalSet {
 /// same default as `Capabilities`). Locked against the real capability
 /// constructors by tests below and module-local asserts in each backend.
 pub fn backend_supports_midturn_delivery(backend: &str) -> bool {
-    matches!(backend, "claude" | "codex")
+    matches!(backend, "claude" | "codex" | "antigravity")
 }
 
 #[cfg(test)]
@@ -276,7 +295,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn midturn_delivery_is_opt_in_and_antigravity_is_excluded() {
+    fn midturn_delivery_is_opt_in_by_default() {
         // Default MUST be false: a new backend is ACP-like until proven otherwise.
         assert!(!Capabilities::default().supports_midturn_delivery);
     }
@@ -292,7 +311,7 @@ mod tests {
         );
         assert_eq!(
             backend_supports_midturn_delivery("antigravity"),
-            crate::backend::antigravity_capabilities().supports_midturn_delivery,
+            crate::backend::antigravity_acp_capabilities().supports_midturn_delivery,
         );
         // Any ACP agent id (open set) falls through to the ACP connection's bit.
         assert_eq!(

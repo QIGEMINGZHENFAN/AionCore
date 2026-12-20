@@ -407,6 +407,7 @@ pub fn step(state: &SessionState, event: SessionEvent) -> (SessionState, Vec<Tra
         | SessionEvent::Provisioning { .. }
         | SessionEvent::Rewound { .. }
         | SessionEvent::ConfigChanged { .. }
+        | SessionEvent::EffortChanged { .. }
         // Async catalog discovery (claude initialize / codex model/list response).
         // Pure UI surface — the conversation projects it to the model/mode picker;
         // the FSM never reads a catalog. No-op here (like ConfigChanged).
@@ -1080,6 +1081,9 @@ mod tests {
                 mode: Some("plan".into()),
                 model: Some("m".into()),
             },
+            SessionEvent::EffortChanged {
+                effort: Some("high".into()),
+            },
             SessionEvent::ToolOutputDelta {
                 item_id: "call_0".into(),
                 text: "line\n".into(),
@@ -1234,6 +1238,7 @@ mod tests {
                 mode: Some("plan".into()),
                 model: None,
             },
+            SessionEvent::EffortChanged { effort: None },
             subagent_update("a1", SubagentStatus::Running, None),
             SessionEvent::SubagentDetail {
                 r#ref: "s".into(),
@@ -1310,11 +1315,11 @@ mod tests {
     #[test]
     fn terminal_states_absorb_every_event_except_turn_started() {
         let events = all_events_except_turn_started();
-        // 32 SessionEvent variants total; minus TurnStarted = 31, but turn_result appears
-        // twice (success + error) → 32 rows. A new variant grows this and trips the assert.
+        // 33 SessionEvent variants total; minus TurnStarted = 32, but turn_result appears
+        // twice (success + error) → 33 rows. A new variant grows this and trips the assert.
         assert_eq!(
             events.len(),
-            32,
+            33,
             "every non-TurnStarted SessionEvent variant must be in the absorb table (+ the TurnResult ok/err split)"
         );
 
@@ -2243,6 +2248,9 @@ mod proptest_totality {
             Just(SessionEvent::ConfigChanged {
                 mode: Some("plan".into()),
                 model: None
+            }),
+            Just(SessionEvent::EffortChanged {
+                effort: Some("high".into())
             }),
             any_substatus().prop_map(|status| SessionEvent::SubagentUpdate {
                 r#ref: "s".into(),

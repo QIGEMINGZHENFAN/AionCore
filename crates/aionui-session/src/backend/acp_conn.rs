@@ -325,6 +325,7 @@ pub fn acp_capabilities() -> Capabilities {
         current_model: None,
         current_mode: None,
         current_effort: None,
+        current_service_tier: None,
         auth_methods: Vec::new(),
         // 009 R2: ACP is one session/prompt at a time — no proactive next-turn
         // input path from the conv layer. can_queue degrades to false (= can_send).
@@ -1607,6 +1608,7 @@ async fn handle_open_response(
                 name,
                 description,
                 reasoning_efforts: Vec::new(),
+                ..Default::default()
             })
             .collect();
         if disc.current_model.is_none() {
@@ -1699,6 +1701,7 @@ fn parse_models(models: &Value) -> Vec<ModelInfo> {
                         name: m.get("name").and_then(Value::as_str).unwrap_or(id).to_string(),
                         description: m.get("description").and_then(Value::as_str).map(str::to_string),
                         reasoning_efforts: Vec::new(),
+                        ..Default::default()
                     })
                 })
                 .collect()

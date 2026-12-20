@@ -721,6 +721,7 @@ pub fn codex_capabilities() -> Capabilities {
         current_model: None,
         current_mode: None,
         current_effort: None,
+        current_service_tier: None,
         auth_methods: vec!["chatgptAuthTokens".into(), "refresh".into()],
         // B5 (mid-turn interjection Task 4): the conversation layer now routes a
         // mid-turn send to Command::Steer (turn/steer soft injection), so a
@@ -2429,6 +2430,7 @@ fn fill_discovery(kind: DiscoveryKind, result: &Value, discovered: &Arc<std::syn
                                             .collect()
                                     })
                                     .unwrap_or_default(),
+                                ..Default::default()
                             })
                         })
                         .collect::<Vec<_>>()

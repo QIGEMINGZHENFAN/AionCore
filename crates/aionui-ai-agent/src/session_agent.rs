@@ -294,6 +294,7 @@ impl CatalogPreload {
                             handshake.available_models.as_ref(),
                             &m.model_id.to_string(),
                         ),
+                        ..Default::default()
                     })
                     .collect::<Vec<_>>();
                 let current = state.current_model_id.to_string();
@@ -5365,6 +5366,7 @@ mod build_mapping_tests {
                 name: "Opus".into(),
                 description: None,
                 reasoning_efforts: Vec::new(),
+                ..Default::default()
             }],
             current_model: Some("opus".into()),
             slash_commands: vec![SlashCommandInfo {
@@ -6579,12 +6581,14 @@ mod persist_tests {
                         name: "Opus".into(),
                         description: None,
                         reasoning_efforts: vec!["low".into(), "medium".into(), "high".into(), "max".into()],
+                        ..Default::default()
                     },
                     ModelInfo {
                         id: "haiku".into(),
                         name: "Haiku".into(),
                         description: None,
                         reasoning_efforts: vec![],
+                        ..Default::default()
                     },
                 ],
                 current_model: Some("opus".into()),
@@ -6653,6 +6657,7 @@ mod persist_tests {
                         name: "Haiku".into(),
                         description: None,
                         reasoning_efforts: vec![],
+                        ..Default::default()
                     }],
                     current_model: Some("haiku".into()),
                     ..Default::default()
@@ -7589,12 +7594,14 @@ mod pump_tests {
                     name: "Default".into(),
                     description: None,
                     reasoning_efforts: Vec::new(),
+                    ..Default::default()
                 },
                 ModelInfo {
                     id: "opus".into(),
                     name: "Opus".into(),
                     description: None,
                     reasoning_efforts: Vec::new(),
+                    ..Default::default()
                 },
             ],
             modes: vec![ModeInfo {
@@ -7656,6 +7663,7 @@ mod pump_tests {
             name: id.into(),
             description: None,
             reasoning_efforts: Vec::new(),
+            ..Default::default()
         };
         let caps = Capabilities {
             current_model: Some("fable".into()),
@@ -7729,6 +7737,7 @@ mod pump_tests {
                     name: "Opus".into(),
                     description: None,
                     reasoning_efforts: Vec::new(),
+                    ..Default::default()
                 }],
                 modes: vec![
                     ModeInfo {
@@ -7841,6 +7850,7 @@ mod pump_tests {
                 name: "Opus".into(),
                 description: None,
                 reasoning_efforts: Vec::new(),
+                ..Default::default()
             }],
             modes: Vec::new(),
             slash_commands: Vec::new(),
@@ -9509,12 +9519,14 @@ mod pump_tests {
                         name: "Opus".into(),
                         description: None,
                         reasoning_efforts: vec![],
+                        ..Default::default()
                     },
                     ModelInfo {
                         id: "sonnet".into(),
                         name: "Sonnet".into(),
                         description: None,
                         reasoning_efforts: vec![],
+                        ..Default::default()
                     },
                 ],
                 current_model: Some("opus".into()),
@@ -9578,6 +9590,7 @@ mod pump_tests {
                     name: "Opus".into(),
                     description: None,
                     reasoning_efforts: vec!["low".into(), "high".into()],
+                    ..Default::default()
                 }],
                 current_model: Some("opus".into()),
                 // The user never picked this explicitly — it is what the CLI reported.
@@ -9711,6 +9724,7 @@ mod pump_tests {
                 name: "Opus".into(),
                 description: None,
                 reasoning_efforts: vec!["low".into(), "high".into()],
+                ..Default::default()
             }],
         );
         emit_config_options_snapshot(
@@ -9724,6 +9738,7 @@ mod pump_tests {
                 name: "Opus".into(),
                 description: None,
                 reasoning_efforts: vec!["low".into(), "high".into()],
+                ..Default::default()
             }],
             task.runtime_for_test(),
         );
@@ -10472,6 +10487,7 @@ mod cold_start_effort_tests {
                 name: "Opus".into(),
                 description: None,
                 reasoning_efforts: vec!["low".into(), "high".into()],
+                ..Default::default()
             }],
             current_model: Some("opus".into()),
             ..Default::default()
@@ -10504,6 +10520,7 @@ mod cold_start_effort_tests {
                 name: "GPT-5.6-Sol".into(),
                 description: None,
                 reasoning_efforts: vec!["low".into(), "high".into()],
+                ..Default::default()
             }],
             current_model: Some("gpt-5.6-sol".into()),
             current_effort: Some("high".into()),
@@ -10537,6 +10554,7 @@ mod cold_start_effort_tests {
                 name: "gemini-3.6-flash-low".into(),
                 description: None,
                 reasoning_efforts: Vec::new(),
+                ..Default::default()
             }],
             ..Default::default()
         };
@@ -10564,6 +10582,7 @@ mod cold_start_effort_tests {
                 name: "gemini-3.6-flash-low".into(),
                 description: None,
                 reasoning_efforts: Vec::new(),
+                ..Default::default()
             }],
             ..Default::default()
         };
@@ -10632,6 +10651,7 @@ mod catalog_writeback_tests {
                     name: "gemini-3.6-flash-high".into(),
                     description: None,
                     reasoning_efforts: Vec::new(),
+                    ..Default::default()
                 }]
             } else {
                 Vec::new()

@@ -354,6 +354,12 @@ pub enum SessionEvent {
         model: Option<String>,
     },
 
+    /// Confirmed reasoning-effort change (e.g. codex `thread/settings/updated`,
+    /// agy acp `config_option_update`). `None` clears the active effort (e.g.
+    /// switching to an Orchestrator model with no `thought_level` axis).
+    /// Reducer no-op (pure UI surface, like `ConfigChanged`).
+    EffortChanged { effort: Option<String> },
+
     /// The selectable model/mode/slash-command catalog became available. Unlike
     /// ACP (whose `session/new` RESPONSE carries the catalog synchronously, so the
     /// frontend picker is populated the instant `open_session` returns), the direct-
@@ -971,6 +977,7 @@ pub fn classify(event: &SessionEvent) -> EventClass {
         | Provisioning { .. }
         | Rewound { .. }
         | ConfigChanged { .. }
+        | EffortChanged { .. }
         | CatalogUpdated { .. }
         | SubagentUpdate { .. }
         | SubagentDetail { .. }
@@ -1029,6 +1036,7 @@ pub fn persist_tier(event: &SessionEvent) -> PersistTier {
             | UsageDelta { .. }
             | Provisioning { .. }
             | ConfigChanged { .. }
+            | EffortChanged { .. }
             // an out-of-turn advisory the user should keep seeing in history
             | Notice { .. }
             | MessageFinalized(..) => PersistTier::Display,
@@ -1137,6 +1145,12 @@ mod additive_tests {
             classify(&SessionEvent::ConfigChanged {
                 mode: Some("plan".into()),
                 model: None
+            }),
+            EventClass::BackendProduced
+        );
+        assert_eq!(
+            classify(&SessionEvent::EffortChanged {
+                effort: Some("high".into())
             }),
             EventClass::BackendProduced
         );
@@ -1390,6 +1404,14 @@ mod additive_tests {
                 Display,
             ),
             (
+                "EffortChanged",
+                SessionEvent::EffortChanged {
+                    effort: Some("high".into()),
+                },
+                BackendProduced,
+                Display,
+            ),
+            (
                 "MessageFinalized",
                 SessionEvent::MessageFinalized(FinalizedMessage {
                     item_id: "m".into(),
@@ -1526,6 +1548,7 @@ mod additive_tests {
             }),
             PersistTier::Display
         );
+        assert_eq!(persist_tier(&SessionEvent::EffortChanged { effort: None }), PersistTier::Display);
         // subagent roster: display + state (resumable)
         assert_eq!(
             persist_tier(&SessionEvent::SubagentUpdate {
@@ -1655,6 +1678,9 @@ mod additive_tests {
             SessionEvent::ConfigChanged {
                 mode: Some("plan".into()),
                 model: None,
+            },
+            SessionEvent::EffortChanged {
+                effort: Some("high".into()),
             },
             SessionEvent::SubagentUpdate {
                 r#ref: "agent-9".into(),

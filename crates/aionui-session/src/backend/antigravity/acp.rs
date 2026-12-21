@@ -138,6 +138,7 @@ pub fn antigravity_acp_dialect() -> AcpDialectOptions {
         }),
         full_auto_wire_mode: Some("accept-edits".to_owned()),
         prefer_config_option_models: true,
+        require_models_on_open: true,
     }
 }
 

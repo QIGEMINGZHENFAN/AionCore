@@ -546,6 +546,21 @@ fn unknown_upstream_classification() -> ClassifiedError {
 }
 
 fn classify_agent_lifecycle(lower: &str) -> Option<ClassifiedError> {
+    // Antigravity (`agy acp`) transient `loadCodeAssist` EOF during `session/new`
+    // caches an empty model catalog per process and later fails every prompt with
+    // "plan model not specified". MUST precede `classify_provider_text` so any
+    // appended stderr "eof" cause is not misclassified as a provider-turn network
+    // error (which would block `TurnRecoveryPolicy::AutoReplayOnce`).
+    if lower.contains("antigravity acp session initialized without available models")
+        || lower.contains("plan model not specified")
+    {
+        return Some(agent_error(
+            "The Agent session failed to load its model catalog",
+            AgentErrorCode::UserAgentHandshakeFailed,
+            true,
+            AgentErrorResolutionKind::ReconnectAgent,
+        ));
+    }
     // codex dead resume anchor (ELECTRON-3Q0): `thread/resume` against a threadId
     // with no on-disk rollout / `turn/start` against a threadId unknown to the
     // process (verified: samples/codex-cli/0.144.1/dead_resume.jsonl). MUST
@@ -2034,6 +2049,24 @@ mod tests {
         assert_resolution_target(detail, AgentErrorResolutionTarget::ProviderSettings);
         let err = AgentSendError::from_agent_error(AgentError::bad_gateway(detail));
         assert_eq!(err.stream_error().retryable, Some(false));
+    }
+
+    #[test]
+    fn classifies_antigravity_missing_model_catalog_as_retryable_agent_handshake_failed() {
+        for detail in [
+            r#"Antigravity ACP session initialized without available models (FetchAvailableModels failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF)"#,
+            "Antigravity ACP session failed: plan model not specified (model catalog unavailable)",
+        ] {
+            let err = AgentSendError::from_agent_error(AgentError::bad_gateway(detail));
+            assert_eq!(err.code(), Some(AgentErrorCode::UserAgentHandshakeFailed), "{detail}");
+            assert_eq!(err.ownership(), Some(AgentErrorOwnership::UserAgent), "{detail}");
+            assert_eq!(err.stream_error().retryable, Some(true), "{detail}");
+            assert_eq!(
+                err.stream_error().resolution.as_ref().map(|r| r.kind),
+                Some(AgentErrorResolutionKind::ReconnectAgent),
+                "{detail}"
+            );
+        }
     }
 
     #[test]

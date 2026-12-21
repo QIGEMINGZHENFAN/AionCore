@@ -78,6 +78,12 @@ pub struct AcpDialectOptions {
     /// the primary structured base-model list and derive per-model
     /// `reasoning_efforts` from `models.availableModels` + `thought_level`.
     pub prefer_config_option_models: bool,
+    /// When `true` (e.g. `agy acp`), treat a `session/new|resume` result that
+    /// omits both `models` and `configOptions["model"]` as a degraded startup
+    /// failure instead of binding a model-less session. `agy` caches a transient
+    /// `loadCodeAssist` EOF per process and later fails every turn with
+    /// `"failed to construct executor: plan model not specified"` as normal text.
+    pub require_models_on_open: bool,
 }
 
 /// Connection-level factory for ACP. Holds the injected `Spawner` (S14 — never
@@ -180,6 +186,7 @@ impl BackendConnection for AcpConnection {
         // and re-aligns the agent to the DESIRED config (decision A — backend self-heals
         // on open). Skip entirely when nothing is desired (no spurious set_* / no task).
         if backend.wake.config.mode.is_some() || backend.wake.config.model.is_some() {
+            backend.startup_reconcile_pending.store(true, Ordering::SeqCst);
             let reconcile = Arc::clone(&backend);
             tokio::spawn(async move { reconcile.reconcile_startup_config().await });
         }
@@ -444,6 +451,17 @@ pub struct AcpSessionBackend {
     /// `session/request_permission` requests auto-approve and mode echoes stay
     /// normalized to the sentinel id.
     full_auto_active: Arc<std::sync::atomic::AtomicBool>,
+    /// Terminal handshake/open error recorded by the reader (e.g. JSON-RPC error
+    /// on `initialize`/`session/new|resume` or degraded model-less `agy acp` open).
+    /// Checked by `bound_session_within` and `reconcile_startup_config` so callers
+    /// fail fast instead of waiting out the full 30s handshake budget.
+    open_failure: Arc<Mutex<Option<String>>>,
+    /// True while `reconcile_startup_config` has been spawned and has not yet
+    /// finished writing initial `SetMode`/`SetModel` frames. `Command::Send` and
+    /// `Command::SetConfigOption` wait on `startup_reconcile_done` so the first
+    /// prompt / `thought_level` update cannot race ahead of startup reconciliation.
+    startup_reconcile_pending: Arc<std::sync::atomic::AtomicBool>,
+    startup_reconcile_done: Arc<tokio::sync::Notify>,
 }
 
 /// Per-request_id offered permission options: `(optionId, kind)` pairs the agent
@@ -690,6 +708,9 @@ impl AcpSessionBackend {
         let pending_prompts = Arc::new(Mutex::new(HashMap::new()));
         let pending_set = Arc::new(Mutex::new(HashMap::new()));
         let pending_perm_options = Arc::new(Mutex::new(HashMap::new()));
+        let open_failure = Arc::new(Mutex::new(None));
+        let startup_reconcile_pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let startup_reconcile_done = Arc::new(tokio::sync::Notify::new());
         let initial_full_auto = wake
             .dialect
             .host_full_auto_mode
@@ -726,6 +747,7 @@ impl AcpSessionBackend {
             discovered: discovered.clone(),
             stdin: stdin.clone(),
             turn_in_flight: turn_in_flight.clone(),
+            open_failure: open_failure.clone(),
         };
         let reader = start_acp_reader(&reader_state, stdout, io.clone());
 
@@ -806,6 +828,9 @@ impl AcpSessionBackend {
             pending_set,
             pending_preamble,
             full_auto_active,
+            open_failure,
+            startup_reconcile_pending,
+            startup_reconcile_done,
         }
     }
 
@@ -835,14 +860,37 @@ impl AcpSessionBackend {
     async fn bound_session_within(&self, budget: std::time::Duration) -> Result<String, BackendError> {
         let polls = (budget.as_millis() / 50).max(1) as u64;
         for _ in 0..polls {
+            if let Some(err) = self.open_failure.lock().await.clone() {
+                return Err(BackendError::Transport(err));
+            }
             if let Some(sid) = self.acp_session_id.lock().await.clone() {
                 return Ok(sid);
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
+        if let Some(err) = self.open_failure.lock().await.clone() {
+            return Err(BackendError::Transport(err));
+        }
         Err(BackendError::HandshakeTimeout(
             "acp sessionId not bound (session/new response not received within handshake budget)".into(),
         ))
+    }
+
+    /// Wait for the one-shot startup `reconcile_startup_config` task (if spawned)
+    /// to finish writing `SetMode`/`SetModel` before sending `session/prompt` or
+    /// `session/set_config_option`. Bounded to 5s so a stalled reconcile cannot
+    /// block the session indefinitely.
+    async fn wait_for_startup_reconcile(&self) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while self.startup_reconcile_pending.load(Ordering::SeqCst) {
+            let notified = self.startup_reconcile_done.notified();
+            if !self.startup_reconcile_pending.load(Ordering::SeqCst) {
+                break;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                break;
+            }
+        }
     }
 
     /// G4: did the agent advertise a GENERIC config option with this id (from the
@@ -869,19 +917,33 @@ impl AcpSessionBackend {
     /// stays zero-change; the pure `reconcile_plan` owns the diff logic. Best-effort:
     /// any dispatch error is logged, never fatal (a turn can still proceed).
     async fn reconcile_startup_config(self: &Arc<Self>) {
-        // Wait for the open-response to be parsed: the reader clears `pending_open`
-        // once it consumes the session/new|load result (same bound as bound_session).
+        struct ReconcileGuard<'a>(&'a AcpSessionBackend);
+        impl Drop for ReconcileGuard<'_> {
+            fn drop(&mut self) {
+                self.0.startup_reconcile_pending.store(false, Ordering::SeqCst);
+                self.0.startup_reconcile_done.notify_waiters();
+            }
+        }
+        let _guard = ReconcileGuard(self);
+
+        // Wait for the open-response to be parsed using the full handshake budget
+        // (matching `bound_session`), because cold-start `session/new` behind a
+        // proxy can take >2s (e.g. `agy acp` routinely takes 3–8s).
+        let polls = (super::handshake_budget().as_millis() / 50).max(1) as u64;
         let mut parsed = false;
-        for _ in 0..40 {
+        for _ in 0..polls {
+            if self.open_failure.lock().await.is_some() {
+                return;
+            }
             if self.pending_open.lock().await.is_none() {
                 parsed = true;
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
-        if !parsed {
-            // No open-response within the window — nothing observed to reconcile
-            // against; a later turn surfaces any real failure. Stay silent (no spam).
+        if !parsed || self.open_failure.lock().await.is_some() {
+            // No open-response within the window (or open already failed) — nothing
+            // observed to reconcile against; a later turn surfaces any real failure.
             return;
         }
         let caps = self.capabilities(); // merges discovered (observed) over the seed
@@ -923,6 +985,7 @@ impl AcpSessionBackend {
     /// rpc id). Shared by `open_session` (initial open) and `wake_handle` (idle-wake
     /// re-attach), so the wire shape lives in one place.
     async fn run_handshake(&self, resume_sid: Option<&str>) -> Result<(), BackendError> {
+        *self.open_failure.lock().await = None;
         let init_id = self.next_rpc_id();
         // Register the initialize rpc id so the reader claims its RESPONSE and parses
         // `authMethods[]` (the advertised auth capability) into Discovered.
@@ -1053,6 +1116,7 @@ struct ReaderCtx {
     discovered: Arc<std::sync::Mutex<Discovered>>,
     stdin: Arc<Mutex<Option<aionui_process::BoxedStdin>>>,
     turn_in_flight: Arc<std::sync::atomic::AtomicBool>,
+    open_failure: Arc<Mutex<Option<String>>>,
 }
 
 /// The process-independent share of `ReaderCtx`: everything cloned into the
@@ -1078,6 +1142,7 @@ struct AcpReaderState {
     /// terminal (synthesized TurnResult / Detached). The idle timer reads it so a
     /// streaming turn is never suspended mid-flight.
     turn_in_flight: Arc<std::sync::atomic::AtomicBool>,
+    open_failure: Arc<Mutex<Option<String>>>,
 }
 
 /// Spawn an ACP JSON-RPC reader over `stdout`/`io` using the shared state. Used
@@ -1106,6 +1171,7 @@ fn start_acp_reader(
             discovered: state.discovered,
             stdin: state.stdin,
             turn_in_flight: state.turn_in_flight,
+            open_failure: state.open_failure,
         })
         .await;
     })
@@ -1165,6 +1231,7 @@ async fn reader_task(ctx: ReaderCtx) {
         discovered,
         stdin,
         turn_in_flight,
+        open_failure,
     } = ctx;
 
     let Some(stdout) = stdout else {
@@ -1183,6 +1250,7 @@ async fn reader_task(ctx: ReaderCtx) {
     };
 
     let mut lines = BufReader::new(stdout).lines();
+    let mut executor_model_error: Option<String> = None;
     loop {
         match lines.next_line().await {
             Ok(Some(line)) => {
@@ -1247,9 +1315,36 @@ async fn reader_task(ctx: ReaderCtx) {
                             // only replay (bound_session() blocks the first prompt until the
                             // load RESPONSE takes the sid), so no live turn output is dropped.
                             let replaying = pending_resume_sid.lock().await.is_some();
+                            let require_models = discovered
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .dialect
+                                .require_models_on_open;
                             let events = map_update(params, &current_model, &discovered).await;
                             if !replaying {
                                 for ev in events {
+                                    // Defense-in-depth for `agy acp`: when the process lost its
+                                    // model catalog, `agy` streams the executor failure as an
+                                    // `agent_message_chunk` followed by `stopReason:"end_turn"`.
+                                    // Suppress the raw delta so `saw_visible_output` stays false
+                                    // and convert turn settlement into a retryable error terminal
+                                    // that triggers automatic process eviction + clean replay.
+                                    if require_models
+                                        && let SessionEvent::MessageDelta { ref text, .. } = ev
+                                        && text
+                                            .to_ascii_lowercase()
+                                            .contains("failed to construct executor: plan model not specified")
+                                    {
+                                        tracing::warn!(
+                                            session_id = %session_id,
+                                            "Antigravity ACP streamed executor missing-model error chunk; converting to retryable turn error"
+                                        );
+                                        executor_model_error = Some(
+                                            "Antigravity ACP session failed: plan model not specified (model catalog unavailable)"
+                                                .to_owned(),
+                                        );
+                                        continue;
+                                    }
                                     emit(&event_tx, &session_id, cur, ev);
                                 }
                             }
@@ -1277,7 +1372,8 @@ async fn reader_task(ctx: ReaderCtx) {
                                 // Error{Backend{message}}, carrying the cause to the 9c
                                 // classifier (→ CheckAgentLogin). Peek stderr so a generic
                                 // JSON-RPC message gets the allowlisted auth cause enriched in.
-                                emit_connect_error(&frame, &io, &event_tx, &session_id, &turn_gen).await;
+                                let msg = emit_connect_error(&frame, &io, &event_tx, &session_id, &turn_gen).await;
+                                *open_failure.lock().await = Some(msg);
                                 // Clear the open marker too: session/new|load will never come
                                 // after a failed initialize, so unblock any waiter (bound_session
                                 // / reconcile) instead of letting it spin out its window.
@@ -1295,9 +1391,11 @@ async fn reader_task(ctx: ReaderCtx) {
                                     &session_id,
                                     &turn_gen,
                                     &event_tx,
+                                    &io,
                                     &acp_session_id,
                                     &pending_resume_sid,
                                     &discovered,
+                                    &open_failure,
                                 )
                                 .await;
                             } else if frame.get("error").is_some() {
@@ -1306,7 +1404,8 @@ async fn reader_task(ctx: ReaderCtx) {
                                 // previously swallowed → opaque hang. Synthesize an error
                                 // terminal (reducer Starting → Error{Backend{message}}), with
                                 // the stderr cause enriched in.
-                                emit_connect_error(&frame, &io, &event_tx, &session_id, &turn_gen).await;
+                                let msg = emit_connect_error(&frame, &io, &event_tx, &session_id, &turn_gen).await;
+                                *open_failure.lock().await = Some(msg);
                             }
                             // G6: clear `pending_open` ONLY AFTER discovery is filled (or the
                             // error is emitted), so the startup-reconcile task (which waits on
@@ -1450,15 +1549,26 @@ async fn reader_task(ctx: ReaderCtx) {
                             // F-4: the prompt-response terminal ends the turn → clear
                             // the turn-active flag so the idle timer may suspend.
                             turn_in_flight.store(false, Ordering::SeqCst);
-                            // G1-B: only peek stderr for an ERROR terminal (the cause
-                            // of a generic JSON-RPC error lives there); a success
-                            // response never needs it — avoids a peek every turn.
-                            let stderr_tail = if is_error_frame {
-                                Some(io.peek_stderr(crate::adapter::STDERR_PEEK_LINES).await)
+                            let exec_err = executor_model_error.take();
+                            let ev = if !is_error_frame && let Some(msg) = exec_err {
+                                SessionEvent::TurnResult {
+                                    is_error: true,
+                                    api_error_status: None,
+                                    result_text: msg,
+                                    epoch: pending.turn_gen,
+                                    outcome: TurnOutcome::Failed,
+                                }
                             } else {
-                                None
+                                // G1-B: only peek stderr for an ERROR terminal (the cause
+                                // of a generic JSON-RPC error lives there); a success
+                                // response never needs it — avoids a peek every turn.
+                                let stderr_tail = if is_error_frame {
+                                    Some(io.peek_stderr(crate::adapter::STDERR_PEEK_LINES).await)
+                                } else {
+                                    None
+                                };
+                                synth_turn_result(&frame, pending.turn_gen, stderr_tail.as_deref())
                             };
-                            let ev = synth_turn_result(&frame, pending.turn_gen, stderr_tail.as_deref());
                             emit(&event_tx, &session_id, pending.turn_gen, ev);
                         }
                     }
@@ -1523,11 +1633,16 @@ async fn emit_connect_error(
     event_tx: &broadcast::Sender<SessionEnvelope>,
     session_id: &str,
     turn_gen: &Arc<AtomicU64>,
-) {
+) -> String {
     let stderr_tail = io.peek_stderr(crate::adapter::STDERR_PEEK_LINES).await;
     let cur = turn_gen.load(Ordering::SeqCst);
     let ev = synth_turn_result(frame, cur, Some(stderr_tail.as_str()));
+    let message = match &ev {
+        SessionEvent::TurnResult { result_text, .. } if !result_text.trim().is_empty() => result_text.clone(),
+        _ => "ACP handshake failed".to_owned(),
+    };
     emit(event_tx, session_id, cur, ev);
+    message
 }
 
 /// Handle the `initialize` RESPONSE: parse the advertised `authMethods[]` (each
@@ -1555,40 +1670,27 @@ fn handle_initialize_response(result: &Value, discovered: &Arc<std::sync::Mutex<
 /// Handle the `session/new` | `session/load` RESPONSE: bind the ACP session id
 /// (→ BackendBound resume anchor) and fill discovered models/modes into the
 /// capability snapshot (ACP carries them in this one response, unlike codex).
+#[allow(clippy::too_many_arguments)]
 async fn handle_open_response(
     result: &Value,
     session_id: &str,
     turn_gen: &Arc<AtomicU64>,
     event_tx: &broadcast::Sender<SessionEnvelope>,
+    io: &Arc<dyn AgentIo>,
     acp_session_id: &Arc<Mutex<Option<String>>>,
     pending_resume_sid: &Arc<Mutex<Option<String>>>,
     discovered: &Arc<std::sync::Mutex<Discovered>>,
+    open_failure: &Arc<Mutex<Option<String>>>,
 ) {
     let cur = turn_gen.load(Ordering::SeqCst);
-    // Bind the ACP session id. `session/new` carries the freshly-minted `sessionId`
-    // in its result; `session/load` does NOT (it returns config/null) — its sid is
-    // the one we asked to re-attach, stashed in `pending_resume_sid`. Binding here
-    // (on the RESPONSE, not pre-seeded) is what makes `bound_session()` block the
-    // first prompt until the load actually completed (ACP spec ordering).
-    // The stashed resume sid is consumed (one-shot per handshake), then used as the
-    // fallback when the response carries no `sessionId` (the session/load case).
+    // Consume the one-shot stashed resume sid up front so replay suppression never
+    // stays latched if open validation rejects a degraded model-less response.
     let resume_sid = pending_resume_sid.lock().await.take();
     let bound_sid = result
         .get("sessionId")
         .and_then(Value::as_str)
         .map(str::to_string)
         .or(resume_sid);
-    if let Some(sid) = bound_sid {
-        *acp_session_id.lock().await = Some(sid.clone());
-        emit(
-            event_tx,
-            session_id,
-            cur,
-            SessionEvent::BackendBound {
-                backend_session_id: Some(sid),
-            },
-        );
-    }
     // models / modes. TWO wire shapes across ACP agents (both LIVE-pinned):
     //   - claude-acp 0.33.x: TOP-LEVEL `result.models`/`result.modes`
     //     (SessionModelState{availableModels[],currentModelId} / SessionModeState).
@@ -1600,7 +1702,7 @@ async fn handle_open_response(
     // set_model does not -32602 on a stale hardcoded id (opencode prod bug). See
     // protocols/design/aioncore-opencode-acp-configoptions-model-mode-prompt.md.
     let config_options = result.get("configOptions");
-    let catalog_event = {
+    let (missing_required_models, catalog_event) = {
         let mut disc = discovered.lock().unwrap_or_else(|e| e.into_inner());
         let structured_models = if disc.dialect.prefer_config_option_models {
             config_option_select(config_options, "model").filter(|(opts, _)| !opts.is_empty())
@@ -1692,7 +1794,10 @@ async fn handle_open_response(
         }
         let raw_mode = disc.current_mode.take();
         disc.current_mode = disc.normalize_observed_mode(raw_mode);
-        if used_structured_models {
+
+        let missing_required_models =
+            disc.dialect.require_models_on_open && disc.models.is_empty() && disc.current_model.is_none();
+        let catalog_event = if !missing_required_models && used_structured_models {
             let mut modes = disc.modes.clone();
             if let Some(host_mode) = &disc.dialect.host_full_auto_mode
                 && !modes.iter().any(|m| m.id == host_mode.id)
@@ -1706,8 +1811,50 @@ async fn handle_open_response(
             })
         } else {
             None
-        }
+        };
+        (missing_required_models, catalog_event)
     };
+
+    if missing_required_models {
+        let stderr_tail = io.peek_stderr(crate::adapter::STDERR_PEEK_LINES).await;
+        let msg = match aionui_common::error_extract::extract_error_message(&stderr_tail) {
+            Some(cause) => format!("Antigravity ACP session initialized without available models ({cause})"),
+            None => "Antigravity ACP session initialized without available models".to_owned(),
+        };
+        tracing::warn!(
+            session_id = %session_id,
+            error = %msg,
+            "Rejecting degraded Antigravity ACP open response without models"
+        );
+        *open_failure.lock().await = Some(msg.clone());
+        emit(
+            event_tx,
+            session_id,
+            cur,
+            SessionEvent::TurnResult {
+                is_error: true,
+                api_error_status: None,
+                result_text: msg,
+                epoch: cur,
+                outcome: TurnOutcome::Failed,
+            },
+        );
+        return;
+    }
+
+    // Bind the ACP session id ONLY after validating the open response so a degraded
+    // model-less process never binds `acp_session_id` or emits `BackendBound`.
+    if let Some(sid) = bound_sid {
+        *acp_session_id.lock().await = Some(sid.clone());
+        emit(
+            event_tx,
+            session_id,
+            cur,
+            SessionEvent::BackendBound {
+                backend_session_id: Some(sid),
+            },
+        );
+    }
     if let Some(ev) = catalog_event {
         emit(event_tx, session_id, cur, ev);
     }
@@ -2743,10 +2890,11 @@ impl SessionBackend for AcpSessionBackend {
                 self.suspend
                     .ensure_awake(aionui_common::now_ms(), || self.wake_handle())
                     .await?;
-                // F-4: mark the turn in flight so the idle timer won't suspend the
-                // ACP CLI mid-turn (the reader clears it at the prompt-response terminal).
-                self.turn_in_flight.store(true, Ordering::SeqCst);
                 let sid = self.bound_session().await?;
+                self.wait_for_startup_reconcile().await;
+                // F-4: mark the turn in flight ONLY after session binding and startup
+                // reconciliation succeed so a failed open never leaks `turn_in_flight = true`.
+                self.turn_in_flight.store(true, Ordering::SeqCst);
                 let cur_gen = self.turn_gen.fetch_add(1, Ordering::SeqCst) + 1;
                 let id = self.next_rpc_id();
                 // Record the pending prompt so the reader synthesizes the terminal
@@ -2762,11 +2910,17 @@ impl SessionBackend for AcpSessionBackend {
                 if let Some(preamble) = self.pending_preamble.lock().await.take() {
                     prompt.insert(0, json!({ "type": "text", "text": preamble }));
                 }
-                self.write_frame(json!({
-                    "jsonrpc": "2.0", "id": id, "method": "session/prompt",
-                    "params": { "sessionId": sid, "prompt": prompt }
-                }))
-                .await?;
+                if let Err(err) = self
+                    .write_frame(json!({
+                        "jsonrpc": "2.0", "id": id, "method": "session/prompt",
+                        "params": { "sessionId": sid, "prompt": prompt }
+                    }))
+                    .await
+                {
+                    self.pending_prompts.lock().await.remove(&id);
+                    self.turn_in_flight.store(false, Ordering::SeqCst);
+                    return Err(err);
+                }
                 // PromptAccepted is Synthesized: the prompt is on the wire, so the
                 // conversation's pending queue can drain now (the terminal arrives
                 // later via the response). Only when a client_msg_id was supplied.
@@ -3042,6 +3196,7 @@ impl SessionBackend for AcpSessionBackend {
                 if self.pending_open.lock().await.is_some() {
                     let _ = self.bound_session().await?;
                 }
+                self.wait_for_startup_reconcile().await;
                 let effective_id = if self.has_config_option(&option_id) {
                     option_id
                 } else if matches!(option_id.as_str(), "reasoning_effort" | "effort")
@@ -3420,14 +3575,18 @@ mod tests {
                   "options": [{ "value": "build", "name": "build" }, { "value": "plan", "name": "plan" }] },
             ]
         });
+        let io: Arc<dyn AgentIo> = Arc::new(FakeAgentIo::never_exits(Vec::new()));
+        let open_failure = Arc::new(Mutex::new(None));
         handle_open_response(
             &opencode_result,
             "s",
             &tg,
             &tx,
+            &io,
             &sid,
             &Arc::new(Mutex::new(None)),
             &disc,
+            &open_failure,
         )
         .await;
         {
@@ -3449,7 +3608,18 @@ mod tests {
             "models": { "currentModelId": "opus", "availableModels": [{ "modelId": "opus", "name": "Opus" }] },
             "modes": { "currentModeId": "default", "availableModes": [{ "id": "default", "name": "Default" }] },
         });
-        handle_open_response(&claude_result, "s", &tg, &tx, &sid, &Arc::new(Mutex::new(None)), &disc).await;
+        handle_open_response(
+            &claude_result,
+            "s",
+            &tg,
+            &tx,
+            &io,
+            &sid,
+            &Arc::new(Mutex::new(None)),
+            &disc,
+            &open_failure,
+        )
+        .await;
         {
             let d = disc.lock().unwrap();
             assert_eq!(d.models[0].id, "opus", "top-level model still parses");
@@ -4590,7 +4760,20 @@ mod tests {
             "must NOT be pre-seeded before the load response"
         );
 
-        handle_open_response(&load_result, "s", &tg, &tx, &acp_session_id, &pending_resume_sid, &disc).await;
+        let io: Arc<dyn AgentIo> = Arc::new(FakeAgentIo::never_exits(Vec::new()));
+        let open_failure = Arc::new(Mutex::new(None));
+        handle_open_response(
+            &load_result,
+            "s",
+            &tg,
+            &tx,
+            &io,
+            &acp_session_id,
+            &pending_resume_sid,
+            &disc,
+            &open_failure,
+        )
+        .await;
 
         assert_eq!(
             acp_session_id.lock().await.as_deref(),
@@ -4918,6 +5101,7 @@ mod tests {
             }),
             full_auto_wire_mode: Some("accept-edits".into()),
             prefer_config_option_models: false,
+            require_models_on_open: false,
         };
         let seg_open = concat!(
             r#"{"jsonrpc":"2.0","id":1,"result":{"sessionId":"agy-yolo","modes":{"currentModeId":"default","availableModes":[{"id":"default","name":"Default"},{"id":"accept-edits","name":"Accept Edits"},{"id":"plan","name":"Plan"}]}}}"#,
@@ -5386,6 +5570,236 @@ mod tests {
             written2.contains(r#""method":"session/set_model""#)
                 && written2.contains(r#""modelId":"gemini-4-neon-xhigh""#),
             "legacy suffixed model id must fall back to session/set_model, got: {written2}"
+        );
+    }
+
+    #[tokio::test]
+    async fn agy_degraded_modelless_open_rejects_binding_and_fast_fails_send() {
+        use crate::backend::CommandMeta;
+        use crate::event::TurnOutcome;
+
+        // Exact wire shape observed from `agy 1.6.1 acp` when `loadCodeAssist` hits EOF:
+        // returns `result` with `sessionId` and `modes` / `configOptions: [{id: "mode"}]`
+        // while completely omitting `models` and `configOptions["model"]`.
+        let degraded_open = concat!(
+            r#"{"jsonrpc":"2.0","id":1,"result":{"sessionId":"degraded-s1","modes":{"currentModeId":"default","availableModes":[{"id":"default","name":"Default"},{"id":"accept-edits","name":"Accept edits"}]},"configOptions":[{"id":"mode","name":"Mode","category":"mode","type":"select","currentValue":"default","options":[{"value":"default","name":"Default"},{"value":"accept-edits","name":"Accept edits"}]}]}}"#,
+            "\n",
+        )
+        .as_bytes()
+        .to_vec();
+
+        let fake = FakeAgentIo::never_exits(Vec::new())
+            .with_gated_tail(degraded_open)
+            .with_stderr(
+                r#"FetchAvailableModels failed: failed to get load code assist response: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF"#,
+            );
+        let release = fake.stdout_releaser();
+        let backend = AcpSessionBackend::build_with_io_and_dialect(
+            "agy-degraded",
+            Box::new(fake),
+            crate::backend::antigravity_acp_dialect(),
+            SessionConfig::default(),
+        )
+        .await;
+        backend.set_pending_open_for_test(1).await;
+        let mut events = backend.events();
+        release();
+
+        let mut saw_bound = false;
+        let mut saw_catalog = false;
+        let mut error_text = None;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(env) = events.next().await {
+                match env.event {
+                    SessionEvent::BackendBound { .. } => saw_bound = true,
+                    SessionEvent::CatalogUpdated { .. } => saw_catalog = true,
+                    SessionEvent::TurnResult {
+                        is_error: true,
+                        result_text,
+                        outcome: TurnOutcome::Failed,
+                        ..
+                    } => {
+                        error_text = Some(result_text);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("degraded open must emit error TurnResult");
+
+        assert!(!saw_bound, "degraded model-less open must NOT bind sessionId");
+        assert!(!saw_catalog, "degraded model-less open must NOT emit CatalogUpdated");
+        let err_msg = error_text.expect("error TurnResult text");
+        assert!(
+            err_msg.contains("Antigravity ACP session initialized without available models"),
+            "unexpected open error text: {err_msg}"
+        );
+
+        // Command::Send must fail fast (not block for 30s) and leave turn_in_flight = false.
+        let started = tokio::time::Instant::now();
+        let send_err = backend
+            .dispatch(Command::Send {
+                content: vec![ContentBlock::Text("hello".into())],
+                metadata: CommandMeta::default(),
+            })
+            .await
+            .expect_err("Send on degraded session must fail fast");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "Send must fast-fail from open_failure, took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            matches!(&send_err, BackendError::Transport(msg) if msg.contains("Antigravity ACP session initialized without available models")),
+            "expected Transport error from open_failure, got: {send_err:?}"
+        );
+        assert!(
+            !backend.turn_in_flight.load(Ordering::SeqCst),
+            "failed Send must not leak turn_in_flight = true"
+        );
+    }
+
+    #[tokio::test]
+    async fn agy_executor_plan_model_not_specified_chunk_converts_to_clean_error_terminal() {
+        use crate::backend::CommandMeta;
+        use crate::event::TurnOutcome;
+
+        let seg_prompt_err = concat!(
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"\n⚠ failed to construct executor: plan model not specified; you must specify a valid model\n"}}}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":1,"result":{"stopReason":"end_turn"}}"#,
+            "\n",
+        )
+        .as_bytes()
+        .to_vec();
+
+        let fake = FakeAgentIo::never_exits(Vec::new()).with_gated_tail(seg_prompt_err);
+        let release = fake.stdout_releaser();
+        let backend = AcpSessionBackend::build_with_io_and_dialect(
+            "agy-exec-err",
+            Box::new(fake),
+            crate::backend::antigravity_acp_dialect(),
+            SessionConfig::default(),
+        )
+        .await;
+        backend.bind_for_test("agy-s1").await;
+        let mut events = backend.events();
+
+        backend
+            .dispatch(Command::Send {
+                content: vec![ContentBlock::Text("hello".into())],
+                metadata: CommandMeta::default(),
+            })
+            .await
+            .expect("Send writes prompt");
+        release();
+
+        let mut saw_message_delta = false;
+        let mut terminal = None;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(env) = events.next().await {
+                match env.event {
+                    SessionEvent::MessageDelta { .. } => saw_message_delta = true,
+                    SessionEvent::TurnResult {
+                        is_error,
+                        result_text,
+                        outcome,
+                        ..
+                    } => {
+                        terminal = Some((is_error, result_text, outcome));
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("TurnResult arrives");
+
+        assert!(
+            !saw_message_delta,
+            "missing-model executor warning chunk must be suppressed so saw_visible_output stays false"
+        );
+        let (is_error, text, outcome) = terminal.expect("TurnResult");
+        assert!(is_error, "missing-model turn must convert to error terminal");
+        assert_eq!(outcome, TurnOutcome::Failed);
+        assert!(
+            text.contains("plan model not specified"),
+            "unexpected converted terminal text: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_reconcile_completes_set_model_and_mode_before_first_send() {
+        use crate::backend::CommandMeta;
+
+        let open_resp = concat!(
+            r#"{"jsonrpc":"2.0","id":1,"result":{"sessionId":"agy-order-s1","models":{"currentModelId":"gemini-4-carbon-medium","availableModels":[{"modelId":"gemini-4-carbon-medium","name":"Gemini Carbon (Medium)"},{"modelId":"gemini-4-neon-high","name":"Gemini Neon (High)"}]},"modes":{"currentModeId":"default","availableModes":[{"id":"default","name":"Default"},{"id":"accept-edits","name":"Accept edits"}]},"configOptions":[{"id":"model","category":"model","currentValue":"gemini-4-carbon","options":[{"value":"gemini-4-carbon","name":"Gemini Carbon"},{"value":"gemini-4-neon","name":"Gemini Neon"}]},{"id":"thought_level","category":"thought_level","currentValue":"medium","options":[{"value":"medium","name":"Medium"},{"value":"high","name":"High"}]},{"id":"mode","category":"mode","currentValue":"default","options":[{"value":"default","name":"Default"},{"value":"accept-edits","name":"Accept edits"}]}]}}"#,
+            "\n",
+        )
+        .as_bytes()
+        .to_vec();
+
+        let fake = FakeAgentIo::never_exits(Vec::new()).with_gated_tail(open_resp);
+        let captured = fake.captured_stdin();
+        let release = fake.stdout_releaser();
+        let cfg = SessionConfig {
+            mode: Some("yolo".into()),
+            model: Some("gemini-4-neon".into()),
+            ..SessionConfig::default()
+        };
+        let backend = Arc::new(
+            AcpSessionBackend::build_with_io_and_dialect(
+                "agy-order",
+                Box::new(fake),
+                crate::backend::antigravity_acp_dialect(),
+                cfg,
+            )
+            .await,
+        );
+        backend.set_pending_open_for_test(1).await;
+        backend.startup_reconcile_pending.store(true, Ordering::SeqCst);
+
+        let reconcile_handle = {
+            let b = Arc::clone(&backend);
+            tokio::spawn(async move { b.reconcile_startup_config().await })
+        };
+        let send_handle = {
+            let b = Arc::clone(&backend);
+            tokio::spawn(async move {
+                b.dispatch(Command::Send {
+                    content: vec![ContentBlock::Text("first message".into())],
+                    metadata: CommandMeta::default(),
+                })
+                .await
+            })
+        };
+
+        // Release open response after a short delay while both reconcile and Send are waiting.
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        release();
+
+        reconcile_handle.await.expect("reconcile task completes");
+        send_handle
+            .await
+            .expect("send task joins")
+            .expect("Send succeeds after reconcile");
+
+        let written = String::from_utf8_lossy(&captured.lock().await.clone()).to_string();
+        let pos_mode = written
+            .find(r#""method":"session/set_mode""#)
+            .expect("session/set_mode must be written");
+        let pos_model = written
+            .find(r#""method":"session/set_config_option""#)
+            .expect("session/set_config_option(model) must be written");
+        let pos_prompt = written
+            .find(r#""method":"session/prompt""#)
+            .expect("session/prompt must be written");
+        assert!(
+            pos_mode < pos_prompt && pos_model < pos_prompt,
+            "startup SetMode and SetModel must precede first session/prompt, got: {written}"
         );
     }
 }

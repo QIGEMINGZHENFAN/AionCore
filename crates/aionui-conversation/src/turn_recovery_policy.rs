@@ -420,4 +420,42 @@ mod tests {
             TurnRecoveryDecision::None
         );
     }
+
+    #[test]
+    fn antigravity_missing_model_catalog_handshake_error_auto_replays_once() {
+        let mut outcome = RelayOutcome {
+            terminal: RelayTerminal::Error {
+                code: Some(AgentErrorCode::UserAgentHandshakeFailed),
+                retryable: Some(true),
+            },
+            attempt: TurnAttemptSummary::default(),
+            ..RelayOutcome::default()
+        };
+        outcome.attempt.terminal_error = Some(AgentStreamErrorData::classified(
+            "The Agent session failed to load its model catalog",
+            AgentErrorCode::UserAgentHandshakeFailed,
+            AgentErrorOwnership::UserAgent,
+            Some("Antigravity ACP session initialized without available models (EOF)".into()),
+            true,
+            false,
+            None,
+        ));
+
+        let decision = TurnRecoveryPolicy::decide(
+            AgentType::Antigravity,
+            Some("antigravity"),
+            &outcome,
+            RuntimeLifecycleState::Active,
+            false,
+        );
+
+        assert_eq!(
+            decision,
+            TurnRecoveryDecision::AutoReplayOnce {
+                reason: AgentKillReason::AgentErrorRecovery,
+                safe_to_auto_replay: true,
+                session_recovery_signal: None,
+            }
+        );
+    }
 }

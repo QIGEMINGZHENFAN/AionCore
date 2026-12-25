@@ -169,8 +169,9 @@ impl BackendConnection for AcpConnection {
         *backend.current_model.lock().await = config.model.clone();
 
         // JSON-RPC handshake (shared with wake_handle so the wire shape is in one
-        // place). Resume pre-seeds the acp_session_id binding so the first prompt
-        // has the sid without waiting on the load response.
+        // place). Store the initial resume sid so an in-place respawn after a
+        // degraded model-less open replays the exact same `session/resume` or
+        // `session/new` handshake.
         let resume_sid = match &spec {
             SessionSpec::Fresh { .. } => None,
             // lost backend session → fresh under the same logical id (§4.1).
@@ -178,15 +179,20 @@ impl BackendConnection for AcpConnection {
             // Unreachable: the logical-id match above already rejected Fork.
             SessionSpec::Fork { .. } => unreachable!("acp_conn rejects SessionSpec::Fork at open"),
         };
+        backend.initial_resume_sid = resume_sid.clone();
         backend.run_handshake(resume_sid.as_deref()).await?;
 
         let backend = Arc::new(backend);
         // G6: the handshake above is fire-and-forget; the agent's OBSERVED mode/model
-        // lands asynchronously in the reader. Spawn a one-shot task that waits for it
-        // and re-aligns the agent to the DESIRED config (decision A — backend self-heals
-        // on open). Skip entirely when nothing is desired (no spurious set_* / no task).
-        if backend.wake.config.mode.is_some() || backend.wake.config.model.is_some() {
-            backend.startup_reconcile_pending.store(true, Ordering::SeqCst);
+        // lands asynchronously in the reader. Spawn a one-shot task that waits for it,
+        // proactively respawns on degraded model-less opens (when `require_models_on_open`
+        // is set), and re-aligns the agent to the DESIRED config (decision A — backend
+        // self-heals on open).
+        let needs_reconcile = backend.wake.config.mode.is_some() || backend.wake.config.model.is_some();
+        if needs_reconcile || backend.wake.dialect.require_models_on_open {
+            if needs_reconcile {
+                backend.startup_reconcile_pending.store(true, Ordering::SeqCst);
+            }
             let reconcile = Arc::clone(&backend);
             tokio::spawn(async move { reconcile.reconcile_startup_config().await });
         }
@@ -456,12 +462,30 @@ pub struct AcpSessionBackend {
     /// Checked by `bound_session_within` and `reconcile_startup_config` so callers
     /// fail fast instead of waiting out the full 30s handshake budget.
     open_failure: Arc<Mutex<Option<String>>>,
+    /// True when the latest `session/new|resume` succeeded on JSON-RPC but omitted
+    /// required model discovery (`require_models_on_open`). Unlike hard auth errors,
+    /// this is a process-cached transient failure in `agy acp` that self-heals by
+    /// respawning a fresh subprocess under `respawn_lock`.
+    degraded_open: Arc<std::sync::atomic::AtomicBool>,
+    /// Serializes in-place subprocess respawns triggered by `degraded_open` so
+    /// background warmup recovery and concurrent `SetModel`/`SetConfigOption`/`Send`
+    /// calls share one respawn instead of spawning duplicate child processes.
+    respawn_lock: Arc<Mutex<()>>,
+    /// Initial resume session ID passed to `open_session` (`None` for fresh sessions),
+    /// preserved so in-place respawn before first binding retries `session/resume`
+    /// with the exact same backend session ID.
+    initial_resume_sid: Option<String>,
     /// True while `reconcile_startup_config` has been spawned and has not yet
     /// finished writing initial `SetMode`/`SetModel` frames. `Command::Send` and
     /// `Command::SetConfigOption` wait on `startup_reconcile_done` so the first
     /// prompt / `thought_level` update cannot race ahead of startup reconciliation.
     startup_reconcile_pending: Arc<std::sync::atomic::AtomicBool>,
     startup_reconcile_done: Arc<tokio::sync::Notify>,
+    /// Latches set when callers explicitly dispatch `SetMode`/`SetModel` before
+    /// startup reconciliation runs, preventing delayed warmup reconciliation from
+    /// overwriting the user's newer picker selection.
+    explicit_mode_dispatched: Arc<std::sync::atomic::AtomicBool>,
+    explicit_model_dispatched: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Per-request_id offered permission options: `(optionId, kind)` pairs the agent
@@ -709,8 +733,12 @@ impl AcpSessionBackend {
         let pending_set = Arc::new(Mutex::new(HashMap::new()));
         let pending_perm_options = Arc::new(Mutex::new(HashMap::new()));
         let open_failure = Arc::new(Mutex::new(None));
+        let degraded_open = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let respawn_lock = Arc::new(Mutex::new(()));
         let startup_reconcile_pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let startup_reconcile_done = Arc::new(tokio::sync::Notify::new());
+        let explicit_mode_dispatched = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let explicit_model_dispatched = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let initial_full_auto = wake
             .dialect
             .host_full_auto_mode
@@ -748,6 +776,7 @@ impl AcpSessionBackend {
             stdin: stdin.clone(),
             turn_in_flight: turn_in_flight.clone(),
             open_failure: open_failure.clone(),
+            degraded_open: degraded_open.clone(),
         };
         let reader = start_acp_reader(&reader_state, stdout, io.clone());
 
@@ -829,8 +858,13 @@ impl AcpSessionBackend {
             pending_preamble,
             full_auto_active,
             open_failure,
+            degraded_open,
+            respawn_lock,
+            initial_resume_sid: None,
             startup_reconcile_pending,
             startup_reconcile_done,
+            explicit_mode_dispatched,
+            explicit_model_dispatched,
         }
     }
 
@@ -857,23 +891,102 @@ impl AcpSessionBackend {
 
     /// Inner (test seam, mirrors codex bound_thread_within): poll for the acp_session_id
     /// binding within `budget`; tests pass a tiny budget to exercise the timeout branch.
+    ///
+    /// When `degraded_open` is set (e.g. `agy acp` cached a transient `loadCodeAssist`
+    /// EOF and returned a model-less open result) and this backend owns a `Spawner`,
+    /// transparently respawns a fresh subprocess up to `MAX_DEGRADED_OPEN_RETRIES`
+    /// times so `SetModel`, `SetConfigOption`, `SetMode`, and `Send` self-heal in
+    /// place instead of leaving the session permanently wedged.
     async fn bound_session_within(&self, budget: std::time::Duration) -> Result<String, BackendError> {
+        const MAX_DEGRADED_OPEN_RETRIES: u32 = 2;
         let polls = (budget.as_millis() / 50).max(1) as u64;
-        for _ in 0..polls {
+        let mut retries = 0u32;
+
+        loop {
+            let mut respawned = false;
+            for _ in 0..polls {
+                if self.degraded_open.load(Ordering::SeqCst) {
+                    if retries < MAX_DEGRADED_OPEN_RETRIES && self.can_respawn() {
+                        retries += 1;
+                        tokio::time::sleep(std::time::Duration::from_millis(300 * u64::from(retries))).await;
+                        if self.recover_degraded_open().await? {
+                            respawned = true;
+                            break;
+                        }
+                    }
+                    let err = self
+                        .open_failure
+                        .lock()
+                        .await
+                        .clone()
+                        .unwrap_or_else(|| "Antigravity ACP session initialized without available models".into());
+                    return Err(BackendError::Transport(err));
+                }
+                if let Some(err) = self.open_failure.lock().await.clone() {
+                    return Err(BackendError::Transport(err));
+                }
+                if let Some(sid) = self.acp_session_id.lock().await.clone() {
+                    return Ok(sid);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            if respawned {
+                continue;
+            }
+            if self.degraded_open.load(Ordering::SeqCst) && retries < MAX_DEGRADED_OPEN_RETRIES && self.can_respawn() {
+                retries += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(300 * u64::from(retries))).await;
+                if self.recover_degraded_open().await? {
+                    continue;
+                }
+            }
             if let Some(err) = self.open_failure.lock().await.clone() {
                 return Err(BackendError::Transport(err));
             }
-            if let Some(sid) = self.acp_session_id.lock().await.clone() {
-                return Ok(sid);
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            return Err(BackendError::HandshakeTimeout(
+                "acp sessionId not bound (session/new response not received within handshake budget)".into(),
+            ));
         }
-        if let Some(err) = self.open_failure.lock().await.clone() {
-            return Err(BackendError::Transport(err));
+    }
+
+    fn can_respawn(&self) -> bool {
+        self.wake.spawner.is_some() && self.wake.command.is_some()
+    }
+
+    /// Kill the degraded model-less ACP subprocess and spawn a fresh one under
+    /// `respawn_lock`, replaying `initialize` + `session/resume|new`. Returns
+    /// `Ok(true)` if the degraded flag was cleared by this call or a racing caller,
+    /// `Ok(false)` when this backend has no spawner (hermetic `FakeAgentIo` tests).
+    async fn recover_degraded_open(&self) -> Result<bool, BackendError> {
+        let _guard = self.respawn_lock.lock().await;
+        if !self.degraded_open.load(Ordering::SeqCst) {
+            return Ok(true);
         }
-        Err(BackendError::HandshakeTimeout(
-            "acp sessionId not bound (session/new response not received within handshake budget)".into(),
-        ))
+        if !self.can_respawn() {
+            return Ok(false);
+        }
+        tracing::warn!(
+            session_id = %self.session_id,
+            "Respawning Antigravity ACP subprocess after degraded model-less open"
+        );
+        // Abort old reader FIRST and reap the bricked child tree (no Detached emitted).
+        self.suspend.terminate().await;
+        self.degraded_open.store(false, Ordering::SeqCst);
+        *self.open_failure.lock().await = None;
+        *self.pending_open.lock().await = None;
+        *self.pending_init.lock().await = None;
+        *self.pending_resume_sid.lock().await = None;
+        {
+            let mut disc = self.discovered.lock().unwrap_or_else(|e| e.into_inner());
+            disc.models.clear();
+            disc.config_options.clear();
+            disc.current_model = None;
+            disc.current_effort = None;
+        }
+        self.suspend
+            .ensure_awake(aionui_common::now_ms(), || self.wake_handle())
+            .await?;
+        Ok(true)
     }
 
     /// Wait for the one-shot startup `reconcile_startup_config` task (if spawned)
@@ -928,27 +1041,57 @@ impl AcpSessionBackend {
 
         // Wait for the open-response to be parsed using the full handshake budget
         // (matching `bound_session`), because cold-start `session/new` behind a
-        // proxy can take >2s (e.g. `agy acp` routinely takes 3–8s).
+        // proxy can take >2s (e.g. `agy acp` routinely takes 3–8s). If `agy acp`
+        // returns a degraded model-less open during warmup, proactively respawn
+        // a fresh subprocess so the session self-heals before any user click.
+        const MAX_WARMUP_DEGRADED_RETRIES: u32 = 2;
         let polls = (super::handshake_budget().as_millis() / 50).max(1) as u64;
+        let mut retries = 0u32;
         let mut parsed = false;
-        for _ in 0..polls {
-            if self.open_failure.lock().await.is_some() {
-                return;
+        'wait_open: loop {
+            for _ in 0..polls {
+                if self.degraded_open.load(Ordering::SeqCst) {
+                    if retries < MAX_WARMUP_DEGRADED_RETRIES && self.can_respawn() {
+                        retries += 1;
+                        tokio::time::sleep(std::time::Duration::from_millis(300 * u64::from(retries))).await;
+                        match self.recover_degraded_open().await {
+                            Ok(true) => continue 'wait_open,
+                            Ok(false) => return,
+                            Err(e) => {
+                                tracing::warn!(
+                                    session_id = %self.session_id,
+                                    error = %e,
+                                    "Warmup respawn after degraded Antigravity ACP open failed"
+                                );
+                                return;
+                            }
+                        }
+                    }
+                    return;
+                }
+                if self.open_failure.lock().await.is_some() {
+                    return;
+                }
+                if self.pending_open.lock().await.is_none() {
+                    parsed = true;
+                    break 'wait_open;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
-            if self.pending_open.lock().await.is_none() {
-                parsed = true;
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            break;
         }
         if !parsed || self.open_failure.lock().await.is_some() {
             // No open-response within the window (or open already failed) — nothing
-            // observed to reconcile against; a later turn surfaces any real failure.
+            // observed to reconcile against; a later command retries or surfaces it.
             return;
         }
         let caps = self.capabilities(); // merges discovered (observed) over the seed
-        let desired_mode = self.wake.config.mode.clone();
-        let desired_model = self.wake.config.model.clone();
+        let desired_mode = (!self.explicit_mode_dispatched.load(Ordering::SeqCst))
+            .then(|| self.wake.config.mode.clone())
+            .flatten();
+        let desired_model = (!self.explicit_model_dispatched.load(Ordering::SeqCst))
+            .then(|| self.wake.config.model.clone())
+            .flatten();
         // `capabilities()` reflects the OBSERVED current_* once discovered is filled,
         // but the open-time seed also wrote desired into the base snapshot — so read
         // observed from `discovered` directly to avoid comparing desired against itself.
@@ -986,6 +1129,7 @@ impl AcpSessionBackend {
     /// re-attach), so the wire shape lives in one place.
     async fn run_handshake(&self, resume_sid: Option<&str>) -> Result<(), BackendError> {
         *self.open_failure.lock().await = None;
+        self.degraded_open.store(false, Ordering::SeqCst);
         let init_id = self.next_rpc_id();
         // Register the initialize rpc id so the reader claims its RESPONSE and parses
         // `authMethods[]` (the advertised auth capability) into Discovered.
@@ -1064,12 +1208,16 @@ impl AcpSessionBackend {
         };
         *self.stdin.lock().await = stdin;
         let reader = start_acp_reader(&self.reader_state, stdout, io.clone());
-        // Replay the handshake against the bound sid (resume re-attach via
-        // session/load). The binding survived the suspend. On a handshake failure,
-        // abort the just-started reader so its AgentIo clone releases and the
-        // freshly-spawned child is reaped (kill_on_drop) — else it leaks (the
-        // controller never takes ownership of a failed wake's handle).
-        let resume_sid = self.acp_session_id.lock().await.clone();
+        // Replay the handshake against the bound sid (or initial_resume_sid when
+        // respawning after a degraded model-less open before first binding). On a
+        // handshake failure, abort the just-started reader so its AgentIo clone
+        // releases and the freshly-spawned child is reaped (kill_on_drop).
+        let resume_sid = self
+            .acp_session_id
+            .lock()
+            .await
+            .clone()
+            .or_else(|| self.initial_resume_sid.clone());
         if let Err(e) = self.run_handshake(resume_sid.as_deref()).await {
             reader.abort();
             return Err(e);
@@ -1117,6 +1265,7 @@ struct ReaderCtx {
     stdin: Arc<Mutex<Option<aionui_process::BoxedStdin>>>,
     turn_in_flight: Arc<std::sync::atomic::AtomicBool>,
     open_failure: Arc<Mutex<Option<String>>>,
+    degraded_open: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// The process-independent share of `ReaderCtx`: everything cloned into the
@@ -1143,6 +1292,7 @@ struct AcpReaderState {
     /// streaming turn is never suspended mid-flight.
     turn_in_flight: Arc<std::sync::atomic::AtomicBool>,
     open_failure: Arc<Mutex<Option<String>>>,
+    degraded_open: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Spawn an ACP JSON-RPC reader over `stdout`/`io` using the shared state. Used
@@ -1172,6 +1322,7 @@ fn start_acp_reader(
             stdin: state.stdin,
             turn_in_flight: state.turn_in_flight,
             open_failure: state.open_failure,
+            degraded_open: state.degraded_open,
         })
         .await;
     })
@@ -1232,6 +1383,7 @@ async fn reader_task(ctx: ReaderCtx) {
         stdin,
         turn_in_flight,
         open_failure,
+        degraded_open,
     } = ctx;
 
     let Some(stdout) = stdout else {
@@ -1396,6 +1548,7 @@ async fn reader_task(ctx: ReaderCtx) {
                                     &pending_resume_sid,
                                     &discovered,
                                     &open_failure,
+                                    &degraded_open,
                                 )
                                 .await;
                             } else if frame.get("error").is_some() {
@@ -1681,6 +1834,7 @@ async fn handle_open_response(
     pending_resume_sid: &Arc<Mutex<Option<String>>>,
     discovered: &Arc<std::sync::Mutex<Discovered>>,
     open_failure: &Arc<Mutex<Option<String>>>,
+    degraded_open: &Arc<std::sync::atomic::AtomicBool>,
 ) {
     let cur = turn_gen.load(Ordering::SeqCst);
     // Consume the one-shot stashed resume sid up front so replay suppression never
@@ -1826,19 +1980,14 @@ async fn handle_open_response(
             error = %msg,
             "Rejecting degraded Antigravity ACP open response without models"
         );
-        *open_failure.lock().await = Some(msg.clone());
-        emit(
-            event_tx,
-            session_id,
-            cur,
-            SessionEvent::TurnResult {
-                is_error: true,
-                api_error_status: None,
-                result_text: msg,
-                epoch: cur,
-                outcome: TurnOutcome::Failed,
-            },
-        );
+        // Record the failure and arm `degraded_open` so `reconcile_startup_config`
+        // and `bound_session_within` transparently respawn a fresh `agy acp` process.
+        // Deliberately do NOT emit a synthetic `TurnResult { is_error: true }` here:
+        // during warmup / config-picker clicks no user turn is active, and emitting
+        // an out-of-turn Error makes BackgroundStreamWatcher inject a spurious
+        // "Agent handshake failed" card into the conversation transcript.
+        *open_failure.lock().await = Some(msg);
+        degraded_open.store(true, Ordering::SeqCst);
         return;
     }
 
@@ -2958,6 +3107,7 @@ impl SessionBackend for AcpSessionBackend {
             }
             Command::SetMode { mode } => {
                 // F-4: between-turn config write → wake a suspended session first.
+                self.explicit_mode_dispatched.store(true, Ordering::SeqCst);
                 self.suspend
                     .ensure_awake(aionui_common::now_ms(), || self.wake_handle())
                     .await?;
@@ -2998,12 +3148,10 @@ impl SessionBackend for AcpSessionBackend {
             }
             Command::SetModel { model } => {
                 // F-4: between-turn config write → wake a suspended session first.
+                self.explicit_model_dispatched.store(true, Ordering::SeqCst);
                 self.suspend
                     .ensure_awake(aionui_common::now_ms(), || self.wake_handle())
                     .await?;
-                if self.wake.dialect.prefer_config_option_models && self.pending_open.lock().await.is_some() {
-                    let _ = self.bound_session().await?;
-                }
                 let sid = self.bound_session().await?;
                 *self.current_model.lock().await = Some(model.clone());
                 let id = self.next_rpc_id();
@@ -3193,9 +3341,10 @@ impl SessionBackend for AcpSessionBackend {
                 self.suspend
                     .ensure_awake(aionui_common::now_ms(), || self.wake_handle())
                     .await?;
-                if self.pending_open.lock().await.is_some() {
-                    let _ = self.bound_session().await?;
-                }
+                // Bind (and self-heal any degraded model-less open) BEFORE checking
+                // `has_config_option`, so a click on `reasoning_effort` after a
+                // degraded warmup recovers instead of failing with CommandNotSupported.
+                let sid = self.bound_session().await?;
                 self.wait_for_startup_reconcile().await;
                 let effective_id = if self.has_config_option(&option_id) {
                     option_id
@@ -3208,7 +3357,6 @@ impl SessionBackend for AcpSessionBackend {
                         command: "set_config_option",
                     });
                 };
-                let sid = self.bound_session().await?;
                 let id = self.next_rpc_id();
                 // Register the pending set so the reader surfaces a JSON-RPC ERROR
                 // response (e.g. an invalid option value) as a Notice{Warning} instead
@@ -3577,6 +3725,7 @@ mod tests {
         });
         let io: Arc<dyn AgentIo> = Arc::new(FakeAgentIo::never_exits(Vec::new()));
         let open_failure = Arc::new(Mutex::new(None));
+        let degraded_open = Arc::new(std::sync::atomic::AtomicBool::new(false));
         handle_open_response(
             &opencode_result,
             "s",
@@ -3587,6 +3736,7 @@ mod tests {
             &Arc::new(Mutex::new(None)),
             &disc,
             &open_failure,
+            &degraded_open,
         )
         .await;
         {
@@ -3618,6 +3768,7 @@ mod tests {
             &Arc::new(Mutex::new(None)),
             &disc,
             &open_failure,
+            &degraded_open,
         )
         .await;
         {
@@ -4762,6 +4913,7 @@ mod tests {
 
         let io: Arc<dyn AgentIo> = Arc::new(FakeAgentIo::never_exits(Vec::new()));
         let open_failure = Arc::new(Mutex::new(None));
+        let degraded_open = Arc::new(std::sync::atomic::AtomicBool::new(false));
         handle_open_response(
             &load_result,
             "s",
@@ -4772,6 +4924,7 @@ mod tests {
             &pending_resume_sid,
             &disc,
             &open_failure,
+            &degraded_open,
         )
         .await;
 
@@ -5574,11 +5727,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn agy_degraded_modelless_open_rejects_binding_and_fast_fails_send() {
+    async fn agy_degraded_modelless_open_rejects_binding_without_spurious_turn_error_and_fast_fails() {
         use crate::backend::CommandMeta;
-        use crate::event::TurnOutcome;
 
-        // Exact wire shape observed from `agy 1.6.1 acp` when `loadCodeAssist` hits EOF:
+        // Exact wire shape observed from `agy 1.6.1/1.6.4 acp` when `loadCodeAssist` fails:
         // returns `result` with `sessionId` and `modes` / `configOptions: [{id: "mode"}]`
         // while completely omitting `models` and `configOptions["model"]`.
         let degraded_open = concat!(
@@ -5605,39 +5757,32 @@ mod tests {
         let mut events = backend.events();
         release();
 
-        let mut saw_bound = false;
-        let mut saw_catalog = false;
-        let mut error_text = None;
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while let Some(env) = events.next().await {
-                match env.event {
-                    SessionEvent::BackendBound { .. } => saw_bound = true,
-                    SessionEvent::CatalogUpdated { .. } => saw_catalog = true,
-                    SessionEvent::TurnResult {
-                        is_error: true,
-                        result_text,
-                        outcome: TurnOutcome::Failed,
-                        ..
-                    } => {
-                        error_text = Some(result_text);
-                        break;
-                    }
-                    _ => {}
-                }
+        // Wait for the reader to process the open response and clear `pending_open`.
+        for _ in 0..40 {
+            if backend.pending_open.lock().await.is_none() {
+                break;
             }
-        })
-        .await
-        .expect("degraded open must emit error TurnResult");
-
-        assert!(!saw_bound, "degraded model-less open must NOT bind sessionId");
-        assert!(!saw_catalog, "degraded model-less open must NOT emit CatalogUpdated");
-        let err_msg = error_text.expect("error TurnResult text");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
         assert!(
-            err_msg.contains("Antigravity ACP session initialized without available models"),
-            "unexpected open error text: {err_msg}"
+            backend.degraded_open.load(Ordering::SeqCst),
+            "degraded model-less open must arm degraded_open"
+        );
+        assert!(
+            backend.acp_session_id.lock().await.is_none(),
+            "degraded model-less open must NOT bind sessionId"
         );
 
-        // Command::Send must fail fast (not block for 30s) and leave turn_in_flight = false.
+        // Must NOT emit BackendBound, CatalogUpdated, OR a spurious out-of-turn TurnResult
+        // (which would make BackgroundStreamWatcher inject a fake error card during warmup).
+        let unexpected = tokio::time::timeout(std::time::Duration::from_millis(120), events.next()).await;
+        assert!(
+            unexpected.is_err(),
+            "degraded warmup open must not emit stream events, got: {unexpected:?}"
+        );
+
+        // Command::Send, SetModel, and SetConfigOption must all fast-fail with Transport
+        // (NOT CommandNotSupported for SetConfigOption) and never leak turn_in_flight.
         let started = tokio::time::Instant::now();
         let send_err = backend
             .dispatch(Command::Send {
@@ -5655,10 +5800,75 @@ mod tests {
             matches!(&send_err, BackendError::Transport(msg) if msg.contains("Antigravity ACP session initialized without available models")),
             "expected Transport error from open_failure, got: {send_err:?}"
         );
+        let cfg_err = backend
+            .dispatch(Command::SetConfigOption {
+                option_id: "reasoning_effort".into(),
+                value: "high".into(),
+            })
+            .await
+            .expect_err("SetConfigOption on degraded session must surface Transport, not CommandNotSupported");
+        assert!(
+            matches!(&cfg_err, BackendError::Transport(msg) if msg.contains("Antigravity ACP session initialized without available models")),
+            "SetConfigOption must hit bound_session recovery before has_config_option, got: {cfg_err:?}"
+        );
         assert!(
             !backend.turn_in_flight.load(Ordering::SeqCst),
             "failed Send must not leak turn_in_flight = true"
         );
+    }
+
+    #[tokio::test]
+    async fn agy_degraded_modelless_open_respawns_through_spawner_on_config_option_and_model() {
+        use crate::testing::FakeSpawner;
+
+        let degraded_open = concat!(
+            r#"{"jsonrpc":"2.0","id":1,"result":{"sessionId":"degraded-s2","modes":{"currentModeId":"default","availableModes":[{"id":"default","name":"Default"}]},"configOptions":[{"id":"mode","category":"mode","currentValue":"default","options":[{"value":"default","name":"Default"}]}]}}"#,
+            "\n",
+        )
+        .as_bytes()
+        .to_vec();
+
+        let spawner = Arc::new(FakeSpawner::new());
+        let command = aionui_common::CommandSpec {
+            command: "agy".into(),
+            args: vec!["acp".into()],
+            env: Vec::new(),
+            cwd: None,
+        };
+        let fake = FakeAgentIo::never_exits(Vec::new()).with_gated_tail(degraded_open);
+        let release = fake.stdout_releaser();
+        let wake = AcpWakeRecipe {
+            spawner: Some(spawner.clone()),
+            command: Some(command),
+            config: SessionConfig::default(),
+            dialect: crate::backend::antigravity_acp_dialect(),
+        };
+        let backend = AcpSessionBackend::spawn_with_wake("agy-respawn".into(), Box::new(fake), wake, None).await;
+        backend.set_pending_open_for_test(1).await;
+        release();
+
+        for _ in 0..40 {
+            if backend.pending_open.lock().await.is_none() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(backend.degraded_open.load(Ordering::SeqCst));
+
+        // Dispatching SetConfigOption("reasoning_effort") must attempt in-place respawn
+        // through the injected Spawner rather than failing with CommandNotSupported.
+        let err = backend
+            .dispatch(Command::SetConfigOption {
+                option_id: "reasoning_effort".into(),
+                value: "high".into(),
+            })
+            .await
+            .expect_err("FakeSpawner records respawn attempt and returns spawn error");
+        assert!(
+            matches!(&err, BackendError::Transport(msg) if msg.contains("resume-spawn failed")),
+            "SetConfigOption must trigger in-place respawn via Spawner, got: {err:?}"
+        );
+        assert_eq!(spawner.call_count(), 1, "degraded open triggered exactly one respawn");
     }
 
     #[tokio::test]
